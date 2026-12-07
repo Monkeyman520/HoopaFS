@@ -116,11 +116,13 @@
   - implements StoragePool
 
 ### PortableImage
-- **Definition:** An engine-independent self-contained logical image (`work.pfs`) with Header, Manifest, Logical Metadata, Data Segments, frozen `64 KiB` BLAKE3 Merkle tree and Random Access Index, and Footer, supporting `Lazy Mount` with `O(log N)` on-demand integrity verification, writable overlay, and cross-backend restore.
+- **Definition:** An engine-independent self-contained logical image (`work.pfs`) with Header, Manifest, Logical Metadata, Data Segments, frozen `64 KiB` BLAKE3 Merkle tree and Random Access Index, and Footer, supporting unified scope-tagged multi-granularity exports (`Snapshot`, `Branch`, `Volume`, `Pool`, `Workspace`, `Directory`) with full `Branch`/`Snapshot`/`Commit` DAG and `SyncAnchor` preservation for `Volume`/`Pool`, view-selector `Lazy Mount` with `O(log N)` on-demand integrity verification, writable overlay, and atomic cross-backend or host-directory restore.
 - **Synonyms:** work.pfs
 - **Relationships:**
   - references Snapshot
   - references Blob
+  - references SyncAnchor
+  - references PortabilityProfile
 
 ### FilesystemProvider
 - **Definition:** A first-class filesystem provider contract (`Managed` and Frozen-Lower `Overlay` with Extent Copy-up in P0; `Passthrough` deferred to P1/Phase 2.5) with explicit `Capability` declaration and no silent semantic downgrade.
@@ -154,6 +156,7 @@
   - implements FilesystemProvider
   - references Branch
   - references Snapshot
+  - references PortableImage
 
 ### ExtentCopyUp
 - **Definition:** The core `FrozenLowerOverlay` copy-on-write mechanism in which partial overwrites of a frozen lower file write only modified byte ranges into upper extents while retaining read-only offset references to the lower source, eliminating full-file copy write amplification.
@@ -185,3 +188,22 @@
   - references Workspace
   - references Session
 
+### NativeBackup
+- **Definition:** An engine-native consistent physical backup (`IMG-009`) captured across a `TransactionGroup` durable barrier with `PoolLock` coordination for all persistent `StoragePool` layouts (`Route D` WAL+Checkpoint with `Pack`/`LocalDir`, `Route C` `redb` with `Pack`/`LocalDir`, `DualRegionContainer` `work.img`, and `RedbSingleFile` `work.img`), accompanied by a BLAKE3 integrity manifest (`backup-manifest.json`) for verified atomic restore (`INV-014`).
+- **Relationships:**
+  - depends on StoragePool
+  - depends on TransactionGroup
+  - references Blob
+
+### PortabilityProfile
+- **Definition:** A cross-platform compatibility contract (`Native` vs `Portable` in P0; `Mapped` deferred to P1) governing filename validity, case-insensitive collisions, Windows reserved names, Unicode normalization collisions, symlink portability, and POSIX executable-bit fidelity across Linux, macOS, and Windows with fail-closed structured diagnostics (`INV-018`).
+- **Relationships:**
+  - belongs to HoopaFS
+  - references Namespace
+  - references PortableImage
+
+### GitWorkspaceDiagnostics
+- **Definition:** A structured inspection report emitted during `PortableImage` export, verification, and restore that verifies multi-Git repository preservation (`.git/`, uncommitted edits, untracked files, symlinks, executable bits) and diagnoses external Git dependencies (`worktree` `.git` pointer/`commondir`/`gitdir`, `.git/objects/info/alternates`, Git LFS pointers/filters, external-path submodules) with optional strict-fail enforcement.
+- **Relationships:**
+  - belongs to PortableImage
+  - references PortabilityProfile
