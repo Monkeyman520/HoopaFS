@@ -416,8 +416,7 @@ impl OverlayProvider {
         parent: InodeId,
         name: &str,
     ) -> FsResult<()> {
-        ws.namespace
-            .validate_name(self.meta.as_ref(), ws.branch_id, parent, name)?;
+        ws.namespace.validate_name_syntax(name)?;
         if ws.namespace.portability == crate::profile::PortabilityProfile::Portable {
             let lower_name = name.to_ascii_lowercase();
             let merged = self.collect_merged_readdir(ws.branch_id, parent)?;

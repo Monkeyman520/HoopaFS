@@ -37,14 +37,8 @@ impl Namespace {
         }
     }
 
-    /// Validates a single filename against basic VFS rules and `PortabilityProfile` (INV-018).
-    pub fn validate_name(
-        &self,
-        meta: &dyn MetadataStore,
-        branch: BranchId,
-        parent: InodeId,
-        name: &str,
-    ) -> FsResult<()> {
+    /// Validates filename syntax against VFS rules and `PortabilityProfile` without querying `MetadataStore`.
+    pub fn validate_name_syntax(&self, name: &str) -> FsResult<()> {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
             return Err(FsError::InvalidArgument(format!(
                 "invalid entry name {:?}",
@@ -73,6 +67,20 @@ impl Namespace {
                     name
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Validates a single filename against basic VFS rules and `PortabilityProfile` (INV-018).
+    pub fn validate_name(
+        &self,
+        meta: &dyn MetadataStore,
+        branch: BranchId,
+        parent: InodeId,
+        name: &str,
+    ) -> FsResult<()> {
+        self.validate_name_syntax(name)?;
+        if self.portability == PortabilityProfile::Portable {
             // Check case-insensitive sibling collision without scanning blindly past limit
             let mut cookie: Option<ReaddirCookie> = None;
             let lower = name.to_ascii_lowercase();
