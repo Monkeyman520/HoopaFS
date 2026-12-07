@@ -1,6 +1,6 @@
 # Freeze Linux FUSE Crate (`fuser`), Coherence Modes, and `ESTALE` Invalidation Contract
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-12-07
 
 ## Context

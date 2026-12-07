@@ -1,6 +1,6 @@
 # P0 Scope Convergence, Pack-First Local Storage, and Wave Delivery
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-12-07
 
 ## Context

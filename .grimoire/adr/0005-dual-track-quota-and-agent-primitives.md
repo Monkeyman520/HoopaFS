@@ -1,6 +1,6 @@
 # CoW Dual-Track Quota, AI Agent Primitives, and Unified Handle Fast Path
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-12-07
 
 ## Context

@@ -1,6 +1,6 @@
 # Freeze Portable Image (64 KiB BLAKE3 Merkle), Recovery/GC Contracts, Remote Bounds, and Linux FUSE Gap
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-12-07
 
 ## Context

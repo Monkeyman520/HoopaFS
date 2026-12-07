@@ -1,6 +1,6 @@
 # Rollback Epoch Forced Revocation, Hybrid GC State Machine, and Physical Reserves
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-12-07
 
 ## Context

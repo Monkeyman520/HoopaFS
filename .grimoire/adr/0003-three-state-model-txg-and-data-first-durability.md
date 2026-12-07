@@ -1,6 +1,6 @@
 # Three-State Model, TXG Barriers, Capability Honesty, and Data-First Durability
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-12-07
 
 ## Context

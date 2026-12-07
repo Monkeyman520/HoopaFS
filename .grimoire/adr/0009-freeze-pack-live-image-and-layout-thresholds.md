@@ -1,6 +1,6 @@
 # Freeze Pack/Segment Backend, Live Image Layout, and Storage Thresholds
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-12-07
 
 ## Context

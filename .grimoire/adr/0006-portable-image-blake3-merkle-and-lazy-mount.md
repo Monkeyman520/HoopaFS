@@ -1,6 +1,6 @@
 # Portable Image BLAKE3 Merkle Tree, Lazy Mount, and Single-File Dual-Mode
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-12-07
 
 ## Context

@@ -1,6 +1,6 @@
 # Core Architecture, Domain Boundaries, and Hybrid Runtime
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-12-07
 
 ## Context
