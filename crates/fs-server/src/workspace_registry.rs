@@ -4,6 +4,7 @@ use fs_core::{
     SnapshotLower, VolumeId, Workspace, WorkspaceId,
 };
 use fs_storage::HostDirFrozenLower;
+use fs_image::{ImageViewSelector, PortableImageLower};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -20,6 +21,11 @@ pub enum OverlayLowerSpec {
     },
     HostDirectory {
         path: PathBuf,
+    },
+    PortableImage {
+        path: PathBuf,
+        #[serde(default)]
+        selector: Option<ImageViewSelector>,
     },
 }
 
@@ -44,6 +50,16 @@ pub struct CreateOverlayWorkspaceReq {
     pub capabilities: CapabilitySet,
     pub quota: QuotaConfig,
     pub ephemeral: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatePortableRoWorkspaceReq {
+    pub workspace_id: Option<u64>,
+    pub upper_volume_id: Option<u64>,
+    pub path: PathBuf,
+    pub selector: Option<ImageViewSelector>,
+    pub portability: PortabilityProfile,
+    pub quota: QuotaConfig,
 }
 
 #[derive(Clone)]
@@ -137,6 +153,9 @@ impl WorkspaceRegistry {
             OverlayLowerSpec::HostDirectory { path } => {
                 Arc::new(HostDirFrozenLower::open(&path)?)
             }
+            OverlayLowerSpec::PortableImage { path, selector } => Arc::new(
+                PortableImageLower::open(&path, selector.unwrap_or_default())?,
+            ),
         };
 
         let upper_vol = VolumeId(
@@ -165,6 +184,27 @@ impl WorkspaceRegistry {
         };
         self.entries.write().insert(ws_id, entry.clone());
         Ok(entry)
+    }
+
+    /// Mounts a read-only `.pfs` `Lazy Mount` workspace (`IMG-004`, `INV-026`, `INV-031`)
+    /// strictly enforcing `CapabilitySet::read_only()` across `MCP`, `HTTP`, and `Linux FUSE`.
+    pub fn create_portable_ro(
+        &self,
+        req: CreatePortableRoWorkspaceReq,
+    ) -> FsResult<WorkspaceEntry> {
+        self.create_overlay(CreateOverlayWorkspaceReq {
+            workspace_id: req.workspace_id,
+            upper_volume_id: req.upper_volume_id,
+            lower: OverlayLowerSpec::PortableImage {
+                path: req.path,
+                selector: req.selector,
+            },
+            copy_up_mode: OverlayCopyUpMode::ExtentCopyUp,
+            portability: req.portability,
+            capabilities: CapabilitySet::read_only(),
+            quota: req.quota,
+            ephemeral: true,
+        })
     }
 
     pub fn get(&self, ws_id: WorkspaceId) -> FsResult<WorkspaceEntry> {

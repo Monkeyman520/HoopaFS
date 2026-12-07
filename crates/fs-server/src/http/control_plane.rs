@@ -14,6 +14,7 @@ use crate::http::middleware::{ApiError, auth_admin};
 use crate::state::DaemonState;
 use crate::workspace_registry::{
     CreateManagedWorkspaceReq, CreateOverlayWorkspaceReq, OverlayLowerSpec,
+    CreatePortableRoWorkspaceReq,
 };
 
 #[derive(Deserialize)]
@@ -48,6 +49,18 @@ pub struct CreateOverlayBody {
     pub quota: Option<QuotaConfig>,
     #[serde(default)]
     pub ephemeral: bool,
+}
+
+#[derive(Deserialize)]
+pub struct CreatePortableMountBody {
+    pub workspace_id: Option<u64>,
+    pub upper_volume_id: Option<u64>,
+    pub path: std::path::PathBuf,
+    #[serde(default)]
+    pub selector: Option<fs_image::ImageViewSelector>,
+    #[serde(default)]
+    pub portable: bool,
+    pub quota: Option<QuotaConfig>,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +207,47 @@ pub async fn create_overlay(
     }
 }
 
+pub async fn create_portable_mount(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreatePortableMountBody>,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    let st = Arc::clone(&state);
+    match state
+        .dispatcher
+        .run(move || {
+            let entry = st
+                .workspaces
+                .create_portable_ro(CreatePortableRoWorkspaceReq {
+                    workspace_id: req.workspace_id,
+                    upper_volume_id: req.upper_volume_id,
+                    path: req.path,
+                    selector: req.selector,
+                    portability: if req.portable {
+                        PortabilityProfile::Portable
+                    } else {
+                        PortabilityProfile::Native
+                    },
+                    quota: req.quota.unwrap_or_default(),
+                })?;
+            Ok(json!({
+                "workspace_id": entry.workspace.id.0,
+                "volume_id": entry.workspace.volume_id.0,
+                "branch_id": entry.workspace.branch_id.0,
+                "lower_origin": entry.lower_origin,
+                "read_only": true,
+            }))
+        })
+        .await
+    {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => ApiError(e).into_response(),
+    }
+}
+
 pub async fn delete_workspace(
     State(state): State<Arc<DaemonState>>,
     headers: HeaderMap,
@@ -216,12 +270,21 @@ pub async fn issue_token(
     if let Err(e) = auth_admin(&state, &headers) {
         return e.into_response();
     }
-    if let Err(e) = state.workspaces.get(WorkspaceId(req.workspace_id)) {
-        return ApiError(e).into_response();
-    }
+    let entry = match state.workspaces.get(WorkspaceId(req.workspace_id)) {
+        Ok(e) => e,
+        Err(e) => return ApiError(e).into_response(),
+    };
+    let req_caps = req.capabilities.unwrap_or(entry.workspace.capabilities);
+    let clamped_caps = CapabilitySet {
+        read: req_caps.read && entry.workspace.capabilities.read,
+        write: req_caps.write && entry.workspace.capabilities.write,
+        create: req_caps.create && entry.workspace.capabilities.create,
+        delete: req_caps.delete && entry.workspace.capabilities.delete,
+        version_admin: req_caps.version_admin && entry.workspace.capabilities.version_admin,
+    };
     let issued = state.tokens.issue_with_ttl(
         WorkspaceId(req.workspace_id),
-        req.capabilities.unwrap_or_else(CapabilitySet::read_write),
+        clamped_caps,
         req.caller_identity,
         req.ttl_secs.map(std::time::Duration::from_secs),
     );

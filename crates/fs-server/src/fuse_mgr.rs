@@ -1,6 +1,4 @@
-use fs_core::{
-    CapabilitySet, FsError, FsResult, HoopaCore, SessionId, WorkspaceId,
-};
+use fs_core::{FsError, FsResult, HoopaCore, SessionId, WorkspaceId};
 use fs_platform::{FuseCoherenceMode, FuseMountConfig, FusePassthroughConfig, FuserMount};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -59,8 +57,7 @@ impl FuseMountManager {
     pub fn mount(&self, req: MountFuseReq) -> FsResult<FuseMountInfo> {
         let entry = self.workspaces.get(WorkspaceId(req.workspace_id))?;
         let sess_id = SessionId(self.next_fuse_sess_id.fetch_add(1, Ordering::Relaxed));
-        let mut ws = entry.workspace.clone();
-        ws.capabilities = CapabilitySet::read_write();
+        let ws = entry.workspace.clone();
         let sess = self.core.new_session(sess_id, ws.id, "linux-fuse");
 
         let cfg = FuseMountConfig {

@@ -50,6 +50,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         )
         .route("/v1/admin/overlays", post(control_plane::create_overlay))
         .route(
+            "/v1/admin/portable-mounts",
+            post(control_plane::create_portable_mount),
+        )
+        .route(
             "/v1/admin/workspaces/{id}",
             delete(control_plane::delete_workspace),
         )

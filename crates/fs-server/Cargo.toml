@@ -12,6 +12,7 @@ path = "src/main.rs"
 fs-core.workspace = true
 fs-storage.workspace = true
 fs-platform.workspace = true
+fs-image.workspace = true
 tokio.workspace = true
 axum.workspace = true
 tower.workspace = true
