@@ -560,10 +560,15 @@ mod linux_fuse_exit_gate {
             })
             .unwrap();
 
-        // Hardlink on FUSE returns ENOTSUP and nlink == 1
-        let link_err = std::fs::hard_link(mnt_managed.join("doc.txt"), mnt_managed.join("hl.txt"))
-            .unwrap_err();
-        assert_eq!(link_err.raw_os_error(), Some(libc::ENOTSUP));
+        // Stage 4: Hardlink on FUSE succeeds (FS-009) and preserves INV-007 nlink == 2 -> 1
+        std::fs::hard_link(mnt_managed.join("doc.txt"), mnt_managed.join("hl.txt")).unwrap();
+        assert_eq!(
+            std::fs::metadata(mnt_managed.join("doc.txt"))
+                .unwrap()
+                .nlink(),
+            2
+        );
+        std::fs::remove_file(mnt_managed.join("hl.txt")).unwrap();
         assert_eq!(
             std::fs::metadata(mnt_managed.join("doc.txt"))
                 .unwrap()

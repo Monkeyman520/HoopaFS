@@ -389,6 +389,9 @@ fn stage3_inv_026_031_lazy_mount_and_adversarial_rejection() {
             snapshot_name: None,
             commit_id: None,
             entries: vec![PfsEntry {
+                nlink: 1,
+                canonical_inode_id: None,
+                xattrs: std::collections::BTreeMap::new(),
                 path: "../escape.txt".into(),
                 kind: PfsEntryKind::File,
                 mode: 0o644,
@@ -679,6 +682,9 @@ fn stage3_inv_018_multi_git_workspace_carry_restore_and_external_diagnostics() {
 fn stage3_inv_018_025_three_platform_portability_and_parity_matrix() {
     fn entry(path: &str, kind: PfsEntryKind) -> PfsEntry {
         PfsEntry {
+            nlink: 1,
+            canonical_inode_id: None,
+            xattrs: std::collections::BTreeMap::new(),
             path: path.into(),
             kind,
             mode: if kind == PfsEntryKind::Symlink { 0o777 } else { 0o644 },

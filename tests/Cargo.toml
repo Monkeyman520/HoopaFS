@@ -28,6 +28,10 @@ path = "stage2_exit_gate/main.rs"
 name = "stage3_exit_gate"
 path = "stage3_exit_gate/main.rs"
 
+[[test]]
+name = "stage4_exit_gate"
+path = "stage4_exit_gate/main.rs"
+
 [dependencies]
 fs-core.workspace = true
 fs-storage.workspace = true

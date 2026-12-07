@@ -1,9 +1,10 @@
 use bytes::Bytes;
 use fs_core::{
     BatchOp, BranchEpoch, BranchId, CapabilitySet, ChangeSummary, DurabilityMode,
-    FilesystemProfile, FsError, HoopaCore, InvalidationHook, LayoutConfig, OpenFlags,
-    PACK_SEGMENT_SIZE_MIN, PoolId, PoolReservesConfig, PortabilityProfile, QuotaConfig,
-    ROOT_INODE_ID, SessionId, VolumeId, WorkspaceId,
+    AdvisoryLockKind, FilesystemProfile, FilesystemProvider, FsError, HoopaCore,
+    InvalidationHook, LayoutConfig, OpenFlags, PACK_SEGMENT_SIZE_MIN, PoolId, PoolReservesConfig,
+    PortabilityProfile, PosixLockRange, QuotaConfig, ROOT_INODE_ID, SeekWhence, SessionId,
+    VolumeId, WorkspaceId, XattrSetFlags,
 };
 use fs_storage::{MetadataBackendKind, PoolOpenOptions, StorageBackendKind, open_pool};
 use parking_lot::Mutex;
@@ -48,12 +49,154 @@ fn verify_backend_conformance(label: &str, core: HoopaCore, is_durable: bool) {
     core.fs()
         .write_file(&ws1, &s1, "/dir/a.txt", b"alpha", 2)
         .unwrap();
+    let q_before = core.quota().usage(ws1.id);
+    core.fs()
+        .as_ref()
+        .link(&ws1, &s1, "/dir/a.txt", "/dir/b.txt")
+        .unwrap();
+    let stat_a = core.fs().stat(&ws1, &s1, "/dir/a.txt").unwrap();
+    let stat_b = core.fs().stat(&ws1, &s1, "/dir/b.txt").unwrap();
+    assert_eq!(stat_a.id, stat_b.id);
+    assert_eq!(stat_a.nlink, 2);
+    assert_eq!(
+        core.fs().read_file(&ws1, &s1, "/dir/b.txt").unwrap().as_ref(),
+        b"alpha"
+    );
+    let q_after = core.quota().usage(ws1.id);
+    assert_eq!(
+        q_before.logical_inodes, q_after.logical_inodes,
+        "{label}: link must charge 0 unique inodes"
+    );
+    core.fs().unlink(&ws1, &s1, "/dir/b.txt").unwrap();
+    assert_eq!(core.fs().stat(&ws1, &s1, "/dir/a.txt").unwrap().nlink, 1);
+
+    // FS-013 Xattr lifecycle + XattrLimits
+    core.fs()
+        .as_ref()
+        .setxattr(
+            &ws1,
+            &s1,
+            "/dir/a.txt",
+            "user.k",
+            b"val",
+            XattrSetFlags::Create,
+            2,
+        )
+        .unwrap();
     assert_eq!(
         core.fs()
-            .link(&ws1, &s1, "/dir/a.txt", "/dir/b.txt")
-            .unwrap_err(),
-        FsError::NotSupported
+            .as_ref()
+            .getxattr(&ws1, &s1, "/dir/a.txt", "user.k")
+            .unwrap(),
+        b"val"
     );
+    assert_eq!(
+        core.fs()
+            .as_ref()
+            .listxattr(&ws1, &s1, "/dir/a.txt")
+            .unwrap(),
+        vec!["user.k".to_string()]
+    );
+    assert!(
+        core.fs()
+            .as_ref()
+            .setxattr(
+                &ws1,
+                &s1,
+                "/dir/a.txt",
+                "trusted.disallowed",
+                b"x",
+                XattrSetFlags::Default,
+                2,
+            )
+            .is_err()
+    );
+    core.fs()
+        .as_ref()
+        .removexattr(&ws1, &s1, "/dir/a.txt", "user.k", 2)
+        .unwrap();
+
+    // FS-012 Sparse File (punch_hole / fallocate / lseek_hole)
+    let sparse_data = vec![0x5Au8; 16 * 1024];
+    core.fs()
+        .write_file(&ws1, &s1, "/dir/sparse.bin", &sparse_data, 2)
+        .unwrap();
+    core.fs()
+        .as_ref()
+        .punch_hole(&ws1, &s1, "/dir/sparse.bin", 4096, 8192, 2)
+        .unwrap();
+    let sp_stat = core.fs().stat(&ws1, &s1, "/dir/sparse.bin").unwrap();
+    assert_eq!(sp_stat.size, 16 * 1024);
+    assert!(sp_stat.blocks < 32, "{label}: expected fewer blocks after hole punch");
+    assert_eq!(
+        core.fs()
+            .as_ref()
+            .lseek_hole(&ws1, &s1, sp_stat.id, 4096, SeekWhence::Hole)
+            .unwrap(),
+        4096
+    );
+    assert_eq!(
+        core.fs()
+            .as_ref()
+            .lseek_hole(&ws1, &s1, sp_stat.id, 4096, SeekWhence::Data)
+            .unwrap(),
+        12 * 1024
+    );
+    core.fs().unlink(&ws1, &s1, "/dir/sparse.bin").unwrap();
+
+    // FS-014 Advisory Locks (flock + fcntl byte-range + conflict + release)
+    let lh1 = core
+        .fs()
+        .open(&ws1, &s1, "/dir/a.txt", OpenFlags::read_write(), 0o644, 2)
+        .unwrap();
+    let lh2 = core
+        .fs()
+        .open(&ws1, &s2, "/dir/a.txt", OpenFlags::read_write(), 0o644, 2)
+        .unwrap();
+    core.fs()
+        .as_ref()
+        .flock(&ws1, &s1, lh1.id, AdvisoryLockKind::Exclusive, true)
+        .unwrap();
+    assert!(matches!(
+        core.fs()
+            .as_ref()
+            .flock(&ws1, &s2, lh2.id, AdvisoryLockKind::Shared, true),
+        Err(FsError::WouldBlock(_))
+    ));
+    core.fs()
+        .as_ref()
+        .setlk(
+            &ws1,
+            &s1,
+            lh1.id,
+            PosixLockRange {
+                kind: AdvisoryLockKind::Exclusive,
+                start: 0,
+                len: Some(4),
+                owner_id: 1,
+                pid: 101,
+            },
+        )
+        .unwrap();
+    let conflict = core
+        .fs()
+        .as_ref()
+        .getlk(
+            &ws1,
+            &s2,
+            lh2.id,
+            PosixLockRange {
+                kind: AdvisoryLockKind::Shared,
+                start: 2,
+                len: Some(4),
+                owner_id: 2,
+                pid: 202,
+            },
+        )
+        .unwrap();
+    assert!(conflict.is_some());
+    core.fs().close(lh1.id, 2).unwrap();
+    core.fs().close(lh2.id, 2).unwrap();
     assert_eq!(core.fs().stat(&ws1, &s1, "/dir/a.txt").unwrap().nlink, 1);
     assert!(matches!(
         core.fs().stat(&ws1, &s1, "/../escape").unwrap_err(),
