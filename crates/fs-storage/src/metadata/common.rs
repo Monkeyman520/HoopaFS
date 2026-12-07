@@ -948,6 +948,7 @@ impl MetadataCoreState {
     pub fn verify_integrity(&self) -> FsResult<Vec<String>> {
         let mut issues = Vec::new();
         for (bid, b) in &self.branches {
+            let mut dentry_counts: HashMap<u64, u32> = HashMap::new();
             b.dentries.iter_all(|(parent, name), target| {
                 if b.inodes.get(parent).is_none() {
                     issues.push(format!(
@@ -955,28 +956,58 @@ impl MetadataCoreState {
                         bid, parent, name
                     ));
                 }
-                let Some(child) = b.inodes.get(target) else {
+                if b.inodes.get(target).is_none() {
                     issues.push(format!(
                         "branch {:?}: dentry ({}, {:?}) -> {} missing target inode (INV-001)",
                         bid, parent, name, target
                     ));
                     return;
-                };
-                if child.nlink != 1 {
-                    issues.push(format!(
-                        "branch {:?}: inode {} has nlink={} != 1 in P0",
-                        bid, target, child.nlink
-                    ));
                 }
+                let cnt = dentry_counts.entry(*target).or_insert(0);
+                *cnt = cnt.saturating_add(1);
             });
             b.inodes.iter_all(|_, meta| {
+                let dentry_count = dentry_counts.get(&meta.id.0).copied().unwrap_or(0);
+                if !meta.overlay_whiteout {
+                    if meta.kind == NodeKind::Dir {
+                        if meta.nlink != 1 {
+                            issues.push(format!(
+                                "branch {:?}: dir inode {} has nlink={} != 1 (INV-007)",
+                                bid, meta.id, meta.nlink
+                            ));
+                        }
+                        if meta.id == ROOT_INODE_ID {
+                            if dentry_count != 0 {
+                                issues.push(format!(
+                                    "branch {:?}: root dir inode {} has {} parent dentries (INV-007)",
+                                    bid, meta.id, dentry_count
+                                ));
+                            }
+                        } else if dentry_count != 1 {
+                            issues.push(format!(
+                                "branch {:?}: dir inode {} has dentry_count={} != 1 (INV-007)",
+                                bid, meta.id, dentry_count
+                            ));
+                        }
+                    } else if meta.nlink == 0 && dentry_count == 0 {
+                        // Active open-unlinked inode (`INV-008`) awaiting final handle close.
+                    } else if meta.nlink != dentry_count {
+                        issues.push(format!(
+                            "branch {:?}: inode {} has nlink={} != dentry_count={} (INV-007)",
+                            bid, meta.id, meta.nlink, dentry_count
+                        ));
+                    }
+                }
                 for ext in &meta.extents {
                     match self.objects.get(&ext.blob_id) {
                         None => issues.push(format!(
                             "branch {:?}: inode {} extent references missing blob {:?} (INV-003)",
                             bid, meta.id, ext.blob_id
                         )),
-                        Some(obj) if obj.state == BlobState::Deleted || obj.state == BlobState::Reclaimable => {
+                        Some(obj)
+                            if obj.state == BlobState::Deleted
+                                || obj.state == BlobState::Reclaimable =>
+                        {
                             issues.push(format!(
                                 "branch {:?}: inode {} extent references {:?} in state {:?} (INV-009)",
                                 bid, meta.id, ext.blob_id, obj.state

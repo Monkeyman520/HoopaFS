@@ -112,22 +112,30 @@ fn managed_posix_isolation_quota_and_fast_path() {
         caller_identity: "agent-2".into(),
     };
 
-    // FS-001..008 + FS-012 zero-fill + FS-009 ENOTSUP
+    // FS-001..008 + FS-012 zero-fill + FS-009 Hardlink + INV-007
     fs.mkdir(&ws, &s1, "/sub", 0o755, 2).unwrap();
     fs.create_file(&ws, &s1, "/sub/hello.txt", 0o644, 3).unwrap();
     fs.write_file(&ws, &s1, "/sub/hello.txt", b"hello world", 4)
         .unwrap();
 
-    // link() returns ENOTSUP and nlink remains 1
-    assert_eq!(
-        fs.link(&ws, &s1, "/sub/hello.txt", "/sub/hard.txt")
-            .unwrap_err(),
-        FsError::NotSupported
-    );
+    // link() creates a hardlink sharing InodeId with nlink = 2 and passes INV-007
+    fs.link(&ws, &s1, "/sub/hello.txt", "/sub/hard.txt")
+        .unwrap();
     let st = fs.stat(&ws, &s1, "/sub/hello.txt").unwrap();
-    assert_eq!(st.nlink, 1);
+    let hard_st = fs.stat(&ws, &s1, "/sub/hard.txt").unwrap();
+    assert_eq!(hard_st.id, st.id);
+    assert_eq!(st.nlink, 2);
+    assert_eq!(hard_st.nlink, 2);
     assert_eq!(st.size, 11);
-
+    assert_eq!(
+        fs.read_file(&ws, &s1, "/sub/hard.txt").unwrap().as_ref(),
+        b"hello world"
+    );
+    assert!(meta.verify_integrity().unwrap().is_empty());
+    fs.unlink(&ws, &s1, "/sub/hard.txt").unwrap();
+    let st_after_unlink = fs.stat(&ws, &s1, "/sub/hello.txt").unwrap();
+    assert_eq!(st_after_unlink.nlink, 1);
+    assert!(meta.verify_integrity().unwrap().is_empty());
     // Truncate past EOF zero-fills (FS-012)
     fs.truncate(&ws, &s1, "/sub/hello.txt", 20, 5).unwrap();
     let read_back = fs.read_file(&ws, &s1, "/sub/hello.txt").unwrap();

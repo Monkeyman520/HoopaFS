@@ -2255,6 +2255,7 @@ impl MetadataStore for RouteCMetadataStore {
         }
         for b in branches {
             let (inodes, dentries) = Self::materialize_branch_w(&tx, &b)?;
+            let mut dentry_counts: HashMap<u64, u32> = HashMap::new();
             for ((parent, name), target) in &dentries {
                 if !inodes.contains_key(parent) {
                     issues.push(format!(
@@ -2262,25 +2263,64 @@ impl MetadataStore for RouteCMetadataStore {
                         b.meta.id, parent, name
                     ));
                 }
-                match inodes.get(target) {
-                    None => issues.push(format!(
+                if !inodes.contains_key(target) {
+                    issues.push(format!(
                         "branch {:?}: dentry ({}, {:?}) -> {} missing inode (INV-001)",
                         b.meta.id, parent, name, target
-                    )),
-                    Some(m) if m.nlink != 1 => issues.push(format!(
-                        "branch {:?}: inode {} nlink={} != 1",
-                        b.meta.id, target, m.nlink
-                    )),
-                    _ => {}
+                    ));
+                } else {
+                    let cnt = dentry_counts.entry(*target).or_insert(0);
+                    *cnt = cnt.saturating_add(1);
                 }
             }
             for meta in inodes.values() {
-                for ext in &meta.extents {
-                    if !objects.contains_key(&ext.blob_id) {
+                let dentry_count = dentry_counts.get(&meta.id.0).copied().unwrap_or(0);
+                if !meta.overlay_whiteout {
+                    if meta.kind == NodeKind::Dir {
+                        if meta.nlink != 1 {
+                            issues.push(format!(
+                                "branch {:?}: dir inode {} has nlink={} != 1 (INV-007)",
+                                b.meta.id, meta.id, meta.nlink
+                            ));
+                        }
+                        if meta.id == ROOT_INODE_ID {
+                            if dentry_count != 0 {
+                                issues.push(format!(
+                                    "branch {:?}: root dir inode {} has {} parent dentries (INV-007)",
+                                    b.meta.id, meta.id, dentry_count
+                                ));
+                            }
+                        } else if dentry_count != 1 {
+                            issues.push(format!(
+                                "branch {:?}: dir inode {} has dentry_count={} != 1 (INV-007)",
+                                b.meta.id, meta.id, dentry_count
+                            ));
+                        }
+                    } else if meta.nlink == 0 && dentry_count == 0 {
+                        // Active open-unlinked inode (`INV-008`) awaiting final handle close.
+                    } else if meta.nlink != dentry_count {
                         issues.push(format!(
+                            "branch {:?}: inode {} has nlink={} != dentry_count={} (INV-007)",
+                            b.meta.id, meta.id, meta.nlink, dentry_count
+                        ));
+                    }
+                }
+                for ext in &meta.extents {
+                    match objects.get(&ext.blob_id) {
+                        None => issues.push(format!(
                             "branch {:?}: inode {} missing blob {:?} (INV-003)",
                             b.meta.id, meta.id, ext.blob_id
-                        ));
+                        )),
+                        Some(obj)
+                            if obj.state == BlobState::Deleted
+                                || obj.state == BlobState::Reclaimable =>
+                        {
+                            issues.push(format!(
+                                "branch {:?}: inode {} extent references {:?} in state {:?} (INV-009)",
+                                b.meta.id, meta.id, ext.blob_id, obj.state
+                            ));
+                        }
+                        _ => {}
                     }
                 }
             }

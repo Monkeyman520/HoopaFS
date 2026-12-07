@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use fs_core::{
     Dentry, FrozenLower, FsError, FsResult, InodeId, LowerNodeMeta, LowerOrigin, NodeKind,
-    ROOT_INODE_ID,
+    ROOT_INODE_ID, SeekWhence,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -261,5 +261,29 @@ impl FrozenLower for HostDirFrozenLower {
         }
         buf.truncate(filled);
         Ok(Bytes::from(buf))
+    }
+
+    fn getxattr(&self, lower_ino: InodeId, _name: &str) -> FsResult<Vec<u8>> {
+        let _ = self.entries.get(&lower_ino).ok_or(FsError::NotFound)?;
+        Err(FsError::NotFound)
+    }
+
+    fn listxattr(&self, lower_ino: InodeId) -> FsResult<Vec<String>> {
+        let _ = self.entries.get(&lower_ino).ok_or(FsError::NotFound)?;
+        Ok(Vec::new())
+    }
+
+    fn lseek_hole(&self, lower_ino: InodeId, offset: u64, whence: SeekWhence) -> FsResult<u64> {
+        let entry = self.entries.get(&lower_ino).ok_or(FsError::NotFound)?;
+        if entry.meta.kind != NodeKind::File {
+            return Err(FsError::IsADirectory);
+        }
+        if offset >= entry.meta.size {
+            return Err(FsError::InvalidArgument("ENXIO: offset past EOF".into()));
+        }
+        match whence {
+            SeekWhence::Data => Ok(offset),
+            SeekWhence::Hole => Ok(entry.meta.size),
+        }
     }
 }
