@@ -146,3 +146,42 @@
 - **Relationships:**
   - belongs to Branch
   - references Commit
+
+### FrozenLowerOverlay
+- **Definition:** A P0 `FilesystemProvider` layering a writable `Managed` upper `Branch` over an immutable `FrozenLower` (`Snapshot`/`Commit` lower or read-only host directory lower in Stage 2; `PortableImage` in Stage 3), supporting `Whiteout`, `Opaque Directory`, `Metadata Copy-up`, `ExtentCopyUp`, `Full Copy-up` fallback, and stable overlay inode identity (`ADR-054`).
+- **Synonyms:** Frozen-Lower Overlay, OverlayProvider
+- **Relationships:**
+  - implements FilesystemProvider
+  - references Branch
+  - references Snapshot
+
+### ExtentCopyUp
+- **Definition:** The core `FrozenLowerOverlay` copy-on-write mechanism in which partial overwrites of a frozen lower file write only modified byte ranges into upper extents while retaining read-only offset references to the lower source, eliminating full-file copy write amplification.
+- **Synonyms:** Extent Copy-up
+- **Relationships:**
+  - belongs to FrozenLowerOverlay
+  - references Extent
+
+### LinuxSandbox
+- **Definition:** Process-level OS defense-in-depth confinement (`SEC-011`) in `fs-platform` supporting composable unprivileged native kernel confinement (`Landlock LSM` + `PR_SET_NO_NEW_PRIVS` + optional `seccomp`/`rlimit`) and `Linux User/Mount Namespace` (`pivot_root`/`chroot`), with upfront kernel capability probing and `ENOTSUP` on non-Linux hosts; never substitutes for VFS security checks.
+- **Synonyms:** SEC-011
+- **Relationships:**
+  - belongs to HoopaFS
+  - depends on Workspace
+
+### StandaloneDaemon
+- **Definition:** The single-process multi-protocol server (`fs-server`) owning one authoritative `HoopaCore` writer and unified cache per persistent `StoragePool` and serving `MCP` (`stdio` and Streamable HTTP), `Linux FUSE` (`fuser`), and `HTTP` (`Axum`) under unified `INV-013` visibility.
+- **Synonyms:** fs-server, Filesystem Server
+- **Relationships:**
+  - depends on StoragePool
+  - communicates with Session
+  - depends on LinuxSandbox
+
+### CapabilityToken
+- **Definition:** A revocable Bearer token managed by `StandaloneDaemon` binding an external `HTTP` or `MCP` caller to a `(Workspace, Session, CapabilitySet)` tuple with instant revocation via `CapabilityRegistry`.
+- **Synonyms:** Capability Bearer Token
+- **Relationships:**
+  - belongs to StandaloneDaemon
+  - references Workspace
+  - references Session
+
