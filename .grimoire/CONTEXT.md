@@ -125,7 +125,7 @@
   - references PortabilityProfile
 
 ### FilesystemProvider
-- **Definition:** A first-class filesystem provider contract (`Managed` and Frozen-Lower `Overlay` with Extent Copy-up in P0; `Passthrough` deferred to P1/Phase 2.5) with explicit `Capability` declaration and no silent semantic downgrade.
+- **Definition:** A first-class filesystem provider contract (`Managed` and Frozen-Lower `Overlay` with Extent Copy-up in P0; `PassthroughProvider` promoted in P1 / Stage 4) with explicit `Capability` declaration and no silent semantic downgrade.
 - **Synonyms:** Provider
 - **Relationships:**
   - belongs to HoopaFS
@@ -207,3 +207,28 @@
 - **Relationships:**
   - belongs to PortableImage
   - references PortabilityProfile
+
+### PassthroughProvider
+- **Definition:** A P1 / Stage 4 `FilesystemProvider` implemented in `fs-platform` that exposes a controlled host OS directory tree via root-handle-anchored syscalls (`openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` on Linux; verified root handles on Windows/macOS) with honest `ContainmentLevel` capability reporting (`INV-025`), unified `CapabilityRegistry` and `IoThrottle` enforcement (`INV-021`), and explicit `ENOTSUP` for unsupported versioning operations.
+- **Synonyms:** Passthrough, HostPassthroughProvider
+- **Relationships:**
+  - implements FilesystemProvider
+  - belongs to HoopaFS
+  - depends on IoThrottle
+  - depends on AdvisoryLockManager
+
+### IoThrottle
+- **Definition:** A lock-free atomic token-bucket IOPS and byte-bandwidth rate limiter (`SEC-008`) enforced per `Workspace` and `StoragePool` with read/write/total budgets, burst support, zero-lock fast bypass when unconfigured, synchronous non-blocking `Reject` (`RateLimited`) on `HandleFastPath`, and optional bounded async `Throttle(deadline)` in `fs-server`.
+- **Synonyms:** SEC-008, RateLimiter
+- **Relationships:**
+  - belongs to Workspace
+  - belongs to StoragePool
+  - references DualTrackQuota
+
+### AdvisoryLockManager
+- **Definition:** A kernel/provider-coordinated manager for POSIX advisory file locks (`FS-014`), supporting whole-file (`flock`) and byte-range (`fcntl` `F_GETLK`/`F_SETLK`) locks keyed by `(BranchId, InodeId)` with automatic cleanup on handle close and `BranchEpoch` rollback (`INV-029`).
+- **Synonyms:** FS-014, PosixLockManager
+- **Relationships:**
+  - belongs to HoopaFS
+  - references BranchEpoch
+  - references Session
