@@ -255,6 +255,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "fs-core",
+ "fs-image",
  "fs-storage",
  "serde",
  "serde_json",
@@ -274,6 +275,21 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "fs-image"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "crc32fast",
+ "fs-core",
+ "fs-storage",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -299,6 +315,7 @@ dependencies = [
  "blake3",
  "bytes",
  "fs-core",
+ "fs-image",
  "fs-platform",
  "fs-storage",
  "parking_lot",
@@ -408,8 +425,11 @@ name = "hoopafs-tests"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "blake3",
  "bytes",
+ "fs-cli",
  "fs-core",
+ "fs-image",
  "fs-platform",
  "fs-server",
  "fs-storage",
