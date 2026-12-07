@@ -31,4 +31,8 @@ impl FuserMount {
     pub fn mountpoint(&self) -> &Path {
         &self.mountpoint
     }
+
+    pub fn mmap_supported(&self) -> bool {
+        false
+    }
 }

@@ -1,14 +1,15 @@
 use fs_core::{
-    BranchEpoch, BranchId, FilesystemProvider, FileStat, FsError, FsResult, HandleId, HoopaCore,
-    InodeId, InvalidationHook, NodeKind, OpenFlags as CoreOpenFlags, ReaddirCookie, Session,
-    SetAttr, Workspace, now_unix_ns,
+    AdvisoryLockKind, BranchEpoch, BranchId, FallocateMode, FileStat, FilesystemProvider, FsError,
+    FsResult, HandleId, HoopaCore, InodeId, InvalidationHook, NodeKind, OpenFlags as CoreOpenFlags,
+    PosixLockRange, ReaddirCookie, SeekWhence, Session, SetAttr, Workspace, XattrSetFlags,
+    now_unix_ns,
 };
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::FuseMountConfig;
@@ -23,16 +24,83 @@ fn fs_err_to_errno(err: &FsError) -> libc::c_int {
         FsError::NotEmpty => libc::ENOTEMPTY,
         FsError::NotADirectory => libc::ENOTDIR,
         FsError::IsADirectory => libc::EISDIR,
+        FsError::TooManyLinks => libc::EMLINK,
         FsError::NoSpace => libc::ENOSPC,
         FsError::QuotaExceeded(_) => libc::EDQUOT,
+        FsError::RateLimited(_) | FsError::WouldBlock(_) => libc::EAGAIN,
         FsError::PermissionDenied(_)
         | FsError::NamespaceEscape(_)
         | FsError::CapabilityUnsupported(_) => libc::EACCES,
         FsError::NotSupported => libc::ENOTSUP,
-        FsError::InvalidArgument(_)
-        | FsError::PortabilityViolation(_)
-        | FsError::RenameCycle => libc::EINVAL,
+        FsError::InvalidArgument(msg) => {
+            if msg.contains("ENXIO") {
+                libc::ENXIO
+            } else if msg.contains("ENODATA") {
+                libc::ENODATA
+            } else if msg.contains("ERANGE") {
+                libc::ERANGE
+            } else {
+                libc::EINVAL
+            }
+        }
+        FsError::PortabilityViolation(_) | FsError::RenameCycle => libc::EINVAL,
         _ => libc::EIO,
+    }
+}
+
+fn xattr_err_to_errno(err: &FsError) -> libc::c_int {
+    match err {
+        FsError::NotFound => libc::ENODATA,
+        other => fs_err_to_errno(other),
+    }
+}
+
+fn fuse_typ_to_lock_kind(typ: i32) -> Result<AdvisoryLockKind, libc::c_int> {
+    if typ == libc::F_RDLCK {
+        Ok(AdvisoryLockKind::Shared)
+    } else if typ == libc::F_WRLCK {
+        Ok(AdvisoryLockKind::Exclusive)
+    } else if typ == libc::F_UNLCK {
+        Ok(AdvisoryLockKind::Unlock)
+    } else {
+        Err(libc::EINVAL)
+    }
+}
+
+fn lock_kind_to_fuse_typ(kind: AdvisoryLockKind) -> i32 {
+    match kind {
+        AdvisoryLockKind::Shared => libc::F_RDLCK,
+        AdvisoryLockKind::Exclusive => libc::F_WRLCK,
+        AdvisoryLockKind::Unlock => libc::F_UNLCK,
+    }
+}
+
+fn posix_range_from_fuse(
+    start: u64,
+    end: u64,
+    typ: i32,
+    owner_id: u64,
+    pid: u32,
+) -> Result<PosixLockRange, libc::c_int> {
+    let kind = fuse_typ_to_lock_kind(typ)?;
+    let len = if end >= i64::MAX as u64 {
+        None
+    } else {
+        Some(end.saturating_sub(start).saturating_add(1))
+    };
+    Ok(PosixLockRange {
+        kind,
+        start,
+        len,
+        owner_id,
+        pid,
+    })
+}
+
+fn fuse_end_from_range(range: &PosixLockRange) -> u64 {
+    match range.len {
+        None | Some(0) => i64::MAX as u64,
+        Some(l) => range.start.saturating_add(l - 1),
     }
 }
 
@@ -65,6 +133,7 @@ struct FuseInner {
     known_entries: Arc<Mutex<HashSet<(u64, String)>>>,
     host_uid: u32,
     host_gid: u32,
+    mmap_supported: AtomicBool,
 }
 
 impl FuseInner {
@@ -116,7 +185,7 @@ impl FuseInner {
         fuser::FileAttr {
             ino: fuser::INodeNo(self.to_fuse_ino(st.id)),
             size: st.size,
-            blocks: st.size.div_ceil(512),
+            blocks: st.blocks,
             atime: ns_to_system_time(st.atime_ns),
             mtime: ns_to_system_time(st.mtime_ns),
             ctime: ns_to_system_time(st.ctime_ns),
@@ -160,6 +229,30 @@ struct HoopaFuseFs {
 }
 
 impl fuser::Filesystem for HoopaFuseFs {
+    fn init(
+        &mut self,
+        _req: &fuser::Request,
+        config: &mut fuser::KernelConfig,
+    ) -> std::io::Result<()> {
+        // Negotiate POSIX fcntl byte-range locking; note fuser 0.19.0 does not expose a separate
+        // Filesystem::flock callback, so BSD flock(2) remains kernel-managed while fcntl uses getlk/setlk.
+        if config.capabilities().contains(fuser::InitFlags::FUSE_POSIX_LOCKS) {
+            let _ = config.add_capabilities(fuser::InitFlags::FUSE_POSIX_LOCKS);
+        }
+        if self.inner.cfg.coherence.direct_io() {
+            // StrictCoherence keeps FOPEN_DIRECT_IO intact (INV-025); honestly probe kernel ALLOW_MMAP.
+            let supported = config
+                .capabilities()
+                .contains(fuser::InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP)
+                && config
+                    .add_capabilities(fuser::InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP)
+                    .is_ok();
+            self.inner.mmap_supported.store(supported, Ordering::Relaxed);
+        } else {
+            self.inner.mmap_supported.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
     fn lookup(
         &self,
         _req: &fuser::Request,
@@ -205,9 +298,9 @@ impl fuser::Filesystem for HoopaFuseFs {
         let ttl = self.inner.cfg.coherence.ttl();
         if let Some(fh_val) = fh {
             if let Some(hid) = self.inner.handles.lock().get(&fh_val.0).copied() {
-                match self.inner.provider.fast_path().stat_scoped(
-                    self.inner.ws.id,
-                    self.inner.sess.id,
+                match self.inner.provider.stat_handle_scoped(
+                    &self.inner.ws,
+                    &self.inner.sess,
                     hid,
                 ) {
                     Ok(st) => {
@@ -257,9 +350,9 @@ impl fuser::Filesystem for HoopaFuseFs {
         // Verify handle epoch if setattr comes through an open file handle.
         if let Some(fh_val) = fh {
             if let Some(hid) = self.inner.handles.lock().get(&fh_val.0).copied() {
-                if let Err(e) = self.inner.provider.fast_path().stat_scoped(
-                    self.inner.ws.id,
-                    self.inner.sess.id,
+                if let Err(e) = self.inner.provider.stat_handle_scoped(
+                    &self.inner.ws,
+                    &self.inner.sess,
                     hid,
                 ) {
                     reply.error(fuser::Errno::from_i32(fs_err_to_errno(&e)));
@@ -481,15 +574,307 @@ impl fuser::Filesystem for HoopaFuseFs {
     fn link(
         &self,
         _req: &fuser::Request,
-        _ino: fuser::INodeNo,
-        _newparent: fuser::INodeNo,
-        _newname: &OsStr,
+        ino: fuser::INodeNo,
+        newparent: fuser::INodeNo,
+        newname: &OsStr,
         reply: fuser::ReplyEntry,
     ) {
-        // FS-009 Hardlink deferred to P1 (`ADR-0002`, `CONSTITUTION.md` Art. 3 §1).
-        reply.error(fuser::Errno::from_i32(libc::ENOTSUP));
+        let Some(name_str) = newname.to_str() else {
+            reply.error(fuser::Errno::EINVAL);
+            return;
+        };
+        let vfs_ino = self.inner.to_vfs_ino(ino.0);
+        let vfs_newparent = self.inner.to_vfs_ino(newparent.0);
+        match self.inner.provider.link_in_dir(
+            &self.inner.ws,
+            &self.inner.sess,
+            vfs_ino,
+            vfs_newparent,
+            name_str,
+        ) {
+            Ok(st) => {
+                let fuse_ino = self.inner.to_fuse_ino(st.id);
+                self.inner.record_entry(newparent.0, name_str, fuse_ino);
+                let ttl = self.inner.cfg.coherence.ttl();
+                let epoch = self.inner.current_epoch();
+                reply.entry(&ttl, &self.inner.to_file_attr(&st), fuser::Generation(epoch));
+            }
+            Err(e) => reply.error(fuser::Errno::from_i32(fs_err_to_errno(&e))),
+        }
     }
 
+    fn setxattr(
+        &self,
+        _req: &fuser::Request,
+        ino: fuser::INodeNo,
+        name: &OsStr,
+        value: &[u8],
+        flags: i32,
+        _position: u32,
+        reply: fuser::ReplyEmpty,
+    ) {
+        let Some(name_str) = name.to_str() else {
+            reply.error(fuser::Errno::EINVAL);
+            return;
+        };
+        let xflags = if flags == 0 {
+            XattrSetFlags::Default
+        } else if flags == libc::XATTR_CREATE {
+            XattrSetFlags::Create
+        } else if flags == libc::XATTR_REPLACE {
+            XattrSetFlags::Replace
+        } else {
+            reply.error(fuser::Errno::EINVAL);
+            return;
+        };
+        let vfs_ino = self.inner.to_vfs_ino(ino.0);
+        match self.inner.provider.setxattr_inode(
+            &self.inner.ws,
+            &self.inner.sess,
+            vfs_ino,
+            name_str,
+            value,
+            xflags,
+            now_unix_ns(),
+        ) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(fuser::Errno::from_i32(xattr_err_to_errno(&e))),
+        }
+    }
+
+    fn getxattr(
+        &self,
+        _req: &fuser::Request,
+        ino: fuser::INodeNo,
+        name: &OsStr,
+        size: u32,
+        reply: fuser::ReplyXattr,
+    ) {
+        let Some(name_str) = name.to_str() else {
+            reply.error(fuser::Errno::EINVAL);
+            return;
+        };
+        let vfs_ino = self.inner.to_vfs_ino(ino.0);
+        match self
+            .inner
+            .provider
+            .getxattr_inode(&self.inner.ws, &self.inner.sess, vfs_ino, name_str)
+        {
+            Ok(val) => {
+                if size == 0 {
+                    reply.size(val.len() as u32);
+                } else if val.len() > size as usize {
+                    reply.error(fuser::Errno::ERANGE);
+                } else {
+                    reply.data(&val);
+                }
+            }
+            Err(e) => reply.error(fuser::Errno::from_i32(xattr_err_to_errno(&e))),
+        }
+    }
+
+    fn listxattr(
+        &self,
+        _req: &fuser::Request,
+        ino: fuser::INodeNo,
+        size: u32,
+        reply: fuser::ReplyXattr,
+    ) {
+        let vfs_ino = self.inner.to_vfs_ino(ino.0);
+        match self
+            .inner
+            .provider
+            .listxattr_inode(&self.inner.ws, &self.inner.sess, vfs_ino)
+        {
+            Ok(names) => {
+                let mut raw = Vec::new();
+                for n in names {
+                    raw.extend_from_slice(n.as_bytes());
+                    raw.push(0);
+                }
+                if size == 0 {
+                    reply.size(raw.len() as u32);
+                } else if raw.len() > size as usize {
+                    reply.error(fuser::Errno::ERANGE);
+                } else {
+                    reply.data(&raw);
+                }
+            }
+            Err(e) => reply.error(fuser::Errno::from_i32(fs_err_to_errno(&e))),
+        }
+    }
+
+    fn removexattr(
+        &self,
+        _req: &fuser::Request,
+        ino: fuser::INodeNo,
+        name: &OsStr,
+        reply: fuser::ReplyEmpty,
+    ) {
+        let Some(name_str) = name.to_str() else {
+            reply.error(fuser::Errno::EINVAL);
+            return;
+        };
+        let vfs_ino = self.inner.to_vfs_ino(ino.0);
+        match self.inner.provider.removexattr_inode(
+            &self.inner.ws,
+            &self.inner.sess,
+            vfs_ino,
+            name_str,
+            now_unix_ns(),
+        ) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(fuser::Errno::from_i32(xattr_err_to_errno(&e))),
+        }
+    }
+
+    fn fallocate(
+        &self,
+        _req: &fuser::Request,
+        ino: fuser::INodeNo,
+        _fh: fuser::FileHandle,
+        offset: u64,
+        length: u64,
+        mode: i32,
+        reply: fuser::ReplyEmpty,
+    ) {
+        let fmode = if mode == 0 {
+            FallocateMode::Allocate
+        } else if mode == libc::FALLOC_FL_KEEP_SIZE {
+            FallocateMode::KeepSize
+        } else if (mode & libc::FALLOC_FL_PUNCH_HOLE) != 0 {
+            if (mode & libc::FALLOC_FL_KEEP_SIZE) == 0 {
+                reply.error(fuser::Errno::EINVAL);
+                return;
+            }
+            FallocateMode::PunchHole
+        } else {
+            reply.error(fuser::Errno::from_i32(libc::EOPNOTSUPP));
+            return;
+        };
+        let vfs_ino = self.inner.to_vfs_ino(ino.0);
+        match self.inner.provider.fallocate_inode(
+            &self.inner.ws,
+            &self.inner.sess,
+            vfs_ino,
+            fmode,
+            offset,
+            length,
+            now_unix_ns(),
+        ) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(fuser::Errno::from_i32(fs_err_to_errno(&e))),
+        }
+    }
+
+    fn lseek(
+        &self,
+        _req: &fuser::Request,
+        ino: fuser::INodeNo,
+        _fh: fuser::FileHandle,
+        offset: i64,
+        whence: i32,
+        reply: fuser::ReplyLseek,
+    ) {
+        if offset < 0 {
+            reply.error(fuser::Errno::EINVAL);
+            return;
+        }
+        let sw = if whence == libc::SEEK_DATA {
+            SeekWhence::Data
+        } else if whence == libc::SEEK_HOLE {
+            SeekWhence::Hole
+        } else {
+            reply.error(fuser::Errno::EINVAL);
+            return;
+        };
+        let vfs_ino = self.inner.to_vfs_ino(ino.0);
+        match self
+            .inner
+            .provider
+            .lseek_hole(&self.inner.ws, &self.inner.sess, vfs_ino, offset as u64, sw)
+        {
+            Ok(pos) => reply.offset(pos as i64),
+            Err(e) => reply.error(fuser::Errno::from_i32(fs_err_to_errno(&e))),
+        }
+    }
+
+    fn getlk(
+        &self,
+        _req: &fuser::Request,
+        _ino: fuser::INodeNo,
+        fh: fuser::FileHandle,
+        lock_owner: fuser::LockOwner,
+        start: u64,
+        end: u64,
+        typ: i32,
+        pid: u32,
+        reply: fuser::ReplyLock,
+    ) {
+        let Some(hid) = self.inner.handles.lock().get(&fh.0).copied() else {
+            reply.error(fuser::Errno::EBADF);
+            return;
+        };
+        let req_range = match posix_range_from_fuse(start, end, typ, lock_owner.0, pid) {
+            Ok(r) => r,
+            Err(errno) => {
+                reply.error(fuser::Errno::from_i32(errno));
+                return;
+            }
+        };
+        match self
+            .inner
+            .provider
+            .getlk(&self.inner.ws, &self.inner.sess, hid, req_range)
+        {
+            Ok(Some(conflict)) => {
+                reply.locked(
+                    conflict.start,
+                    fuse_end_from_range(&conflict),
+                    lock_kind_to_fuse_typ(conflict.kind),
+                    conflict.pid,
+                );
+            }
+            Ok(None) => {
+                reply.locked(start, end, libc::F_UNLCK, 0);
+            }
+            Err(e) => reply.error(fuser::Errno::from_i32(fs_err_to_errno(&e))),
+        }
+    }
+
+    fn setlk(
+        &self,
+        _req: &fuser::Request,
+        _ino: fuser::INodeNo,
+        fh: fuser::FileHandle,
+        lock_owner: fuser::LockOwner,
+        start: u64,
+        end: u64,
+        typ: i32,
+        pid: u32,
+        _sleep: bool,
+        reply: fuser::ReplyEmpty,
+    ) {
+        let Some(hid) = self.inner.handles.lock().get(&fh.0).copied() else {
+            reply.error(fuser::Errno::EBADF);
+            return;
+        };
+        let req_range = match posix_range_from_fuse(start, end, typ, lock_owner.0, pid) {
+            Ok(r) => r,
+            Err(errno) => {
+                reply.error(fuser::Errno::from_i32(errno));
+                return;
+            }
+        };
+        match self
+            .inner
+            .provider
+            .setlk(&self.inner.ws, &self.inner.sess, hid, req_range)
+        {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(fuser::Errno::from_i32(fs_err_to_errno(&e))),
+        }
+    }
     fn create(
         &self,
         _req: &fuser::Request,
@@ -611,9 +996,9 @@ impl fuser::Filesystem for HoopaFuseFs {
             reply.error(fuser::Errno::EBADF);
             return;
         };
-        match self.inner.provider.fast_path().read_at_scoped(
-            self.inner.ws.id,
-            self.inner.sess.id,
+        match self.inner.provider.read_at_scoped(
+            &self.inner.ws,
+            &self.inner.sess,
             hid,
             offset,
             size as usize,
@@ -639,9 +1024,9 @@ impl fuser::Filesystem for HoopaFuseFs {
             reply.error(fuser::Errno::EBADF);
             return;
         };
-        match self.inner.provider.fast_path().write_at_scoped(
-            self.inner.ws.id,
-            self.inner.sess.id,
+        match self.inner.provider.write_at_scoped(
+            &self.inner.ws,
+            &self.inner.sess,
             hid,
             offset,
             data,
@@ -664,9 +1049,9 @@ impl fuser::Filesystem for HoopaFuseFs {
             return;
         };
         let now = now_unix_ns();
-        match self.inner.provider.fast_path().flush_scoped(
-            self.inner.ws.id,
-            self.inner.sess.id,
+        match self.inner.provider.flush_scoped(
+            &self.inner.ws,
+            &self.inner.sess,
             hid,
             now,
         ) {
@@ -688,9 +1073,9 @@ impl fuser::Filesystem for HoopaFuseFs {
             return;
         };
         let now = now_unix_ns();
-        match self.inner.provider.fast_path().fsync_scoped(
-            self.inner.ws.id,
-            self.inner.sess.id,
+        match self.inner.provider.fsync_scoped(
+            &self.inner.ws,
+            &self.inner.sess,
             hid,
             now,
         ) {
@@ -847,6 +1232,7 @@ impl InvalidationHook for FuseRollbackHook {
 pub struct FuserMount {
     mountpoint: PathBuf,
     core: Arc<HoopaCore>,
+    inner: Arc<FuseInner>,
     hook: Arc<dyn InvalidationHook>,
     _session: fuser::BackgroundSession,
 }
@@ -880,9 +1266,10 @@ impl FuserMount {
             known_entries: Arc::clone(&known_entries),
             host_uid,
             host_gid,
+            mmap_supported: AtomicBool::new(!cfg.coherence.direct_io()),
         });
 
-        let fs = HoopaFuseFs { inner };
+        let fs = HoopaFuseFs { inner: Arc::clone(&inner) };
         let mut fcfg = fuser::Config::default();
         fcfg.acl = if cfg.allow_other {
             fuser::SessionACL::All
@@ -914,6 +1301,7 @@ impl FuserMount {
         Ok(Self {
             mountpoint,
             core,
+            inner,
             hook,
             _session: bg,
         })
@@ -921,6 +1309,10 @@ impl FuserMount {
 
     pub fn mountpoint(&self) -> &Path {
         &self.mountpoint
+    }
+
+    pub fn mmap_supported(&self) -> bool {
+        self.inner.mmap_supported.load(Ordering::Relaxed)
     }
 }
 
