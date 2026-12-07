@@ -6,6 +6,10 @@ members = [
     "proto-txg",
     "proto-layout",
     "proto-recovery",
+    "proto-workspace",
+    "proto-io",
+    "proto-image",
+    "proto-remote-sim",
 ]
 
 [workspace.package]

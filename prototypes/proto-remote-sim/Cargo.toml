@@ -1,0 +1,15 @@
+[package]
+name = "proto-remote-sim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+proto-common.workspace = true
+proto-meta.workspace = true
+blake3.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

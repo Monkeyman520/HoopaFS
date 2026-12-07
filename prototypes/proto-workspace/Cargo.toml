@@ -1,0 +1,13 @@
+[package]
+name = "proto-workspace"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+proto-common.workspace = true
+proto-meta.workspace = true
+proto-txg.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

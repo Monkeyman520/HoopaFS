@@ -1,0 +1,19 @@
+[package]
+name = "proto-io"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+proto-common.workspace = true
+proto-layout.workspace = true
+proto-recovery.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.19", features = ["libfuse3"] }
+fuse3 = { version = "0.10", features = ["tokio-runtime", "unprivileged"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+futures-util = "0.3"
+libc = "0.2"

@@ -1,0 +1,14 @@
+[package]
+name = "proto-image"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+proto-common.workspace = true
+proto-layout.workspace = true
+blake3.workspace = true
+crc32fast.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
