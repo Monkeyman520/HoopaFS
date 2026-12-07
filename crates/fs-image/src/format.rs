@@ -1,10 +1,10 @@
 use fs_core::{
     BranchId, BranchMeta, CommitId, CommitNode, FsError, FsResult, MAGIC_PFS, MAGIC_PFS_FOOTER,
     PFS_BLOCK_SIZE as CORE_PFS_BLOCK_SIZE, PoolId, PortabilityProfile, SnapshotId, SnapshotMeta,
-    SyncAnchor, VolumeId, WorkspaceId,
+    SyncAnchor, VolumeId, WorkspaceId, XattrLimits,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -16,6 +16,7 @@ pub const PFS_FOOTER_SIZE: usize = 72;
 pub const PFS_BLOCK_SIZE: usize = CORE_PFS_BLOCK_SIZE;
 pub const PFS_FORMAT_VERSION: u32 = 1;
 
+pub const FEATURE_COMPAT_HARDLINK_XATTR: u64 = 1 << 0;
 pub const FEATURE_MERKLE_BLAKE3: u64 = 1 << 0;
 /// Reserved P1 incompat/ro_compat feature flags (must remain unset in P0).
 pub const FEATURE_P1_COMPRESSED: u64 = 1 << 1;
@@ -400,6 +401,9 @@ pub struct PfsExtentSlice {
     pub len: u64,
 }
 
+fn default_nlink_one() -> u32 {
+    1
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PfsEntry {
     pub path: String,
@@ -413,6 +417,12 @@ pub struct PfsEntry {
     pub ctime_ns: u64,
     pub extents: Vec<PfsExtentSlice>,
     pub symlink_target: Option<String>,
+    #[serde(default = "default_nlink_one")]
+    pub nlink: u32,
+    #[serde(default)]
+    pub canonical_inode_id: Option<u64>,
+    #[serde(default)]
+    pub xattrs: BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -507,6 +517,8 @@ pub fn validate_pfs_metadata(meta: &PfsMetadata, data_len: u64) -> FsResult<()> 
             )));
         }
         let mut seen_paths = HashSet::new();
+        let mut canonical_groups: HashMap<u64, (PfsEntryKind, u64, u32, usize)> = HashMap::new();
+        let xattr_limits = XattrLimits::default();
         for entry in &tree.entries {
             validate_pfs_path(&entry.path)?;
             if !seen_paths.insert(entry.path.as_str()) {
@@ -520,6 +532,53 @@ pub fn validate_pfs_metadata(meta: &PfsMetadata, data_len: u64) -> FsResult<()> 
                     "symlink entry {:?} missing target",
                     entry.path
                 )));
+            }
+            if entry.nlink == 0 {
+                return Err(FsError::CorruptionDetected(format!(
+                    "entry {:?} has nlink == 0",
+                    entry.path
+                )));
+            }
+            if entry.kind == PfsEntryKind::Dir && entry.nlink != 1 {
+                return Err(FsError::CorruptionDetected(format!(
+                    "directory entry {:?} has invalid nlink {}",
+                    entry.path, entry.nlink
+                )));
+            }
+            if entry.xattrs.len() > xattr_limits.max_attrs_per_inode {
+                return Err(FsError::CorruptionDetected(format!(
+                    "entry {:?} exceeds xattr count limit",
+                    entry.path
+                )));
+            }
+            for (k, v) in &entry.xattrs {
+                xattr_limits
+                    .validate_name(k)
+                    .map_err(|e| FsError::CorruptionDetected(format!("invalid xattr {k:?}: {e}")))?;
+                if v.len() > xattr_limits.max_value_len {
+                    return Err(FsError::CorruptionDetected(format!(
+                        "entry {:?} xattr {k:?} value exceeds limit",
+                        entry.path
+                    )));
+                }
+            }
+            if let Some(cid) = entry.canonical_inode_id {
+                if entry.kind == PfsEntryKind::Dir {
+                    return Err(FsError::CorruptionDetected(format!(
+                        "directory {:?} cannot carry shared canonical_inode_id",
+                        entry.path
+                    )));
+                }
+                let group = canonical_groups
+                    .entry(cid)
+                    .or_insert((entry.kind, entry.size, entry.nlink, 0));
+                if group.0 != entry.kind || group.1 != entry.size || group.2 != entry.nlink {
+                    return Err(FsError::CorruptionDetected(format!(
+                        "hardlink group {cid} has inconsistent metadata at {:?}",
+                        entry.path
+                    )));
+                }
+                group.3 += 1;
             }
             for ext in &entry.extents {
                 let end_log = ext
@@ -632,10 +691,20 @@ pub fn write_pfs_atomic(
     let merkle_offset = data_offset + data_len;
     let merkle_len = merkle_bytes.len() as u64;
 
+    let has_hardlink_or_xattr = metadata.trees.iter().any(|t| {
+        t.entries
+            .iter()
+            .any(|e| e.nlink > 1 || e.canonical_inode_id.is_some() || !e.xattrs.is_empty())
+    });
+    let compat_features = if has_hardlink_or_xattr {
+        FEATURE_COMPAT_HARDLINK_XATTR
+    } else {
+        0
+    };
     let mut hdr = PfsHeader {
         magic: MAGIC_PFS,
         format_version: PFS_FORMAT_VERSION,
-        compat_features: 0,
+        compat_features,
         incompat_features: FEATURE_MERKLE_BLAKE3,
         ro_compat_features: 0,
         block_size: PFS_BLOCK_SIZE as u32,
@@ -714,6 +783,9 @@ mod tests {
                 snapshot_name: None,
                 commit_id: None,
                 entries: vec![PfsEntry {
+                    nlink: 1,
+                    canonical_inode_id: None,
+                    xattrs: BTreeMap::new(),
                     path: "hello.txt".into(),
                     kind: PfsEntryKind::File,
                     mode: 0o644,

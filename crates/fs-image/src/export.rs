@@ -166,6 +166,9 @@ fn entry_from_inode_meta(
             ctime_ns: meta.ctime_ns,
             extents: Vec::new(),
             symlink_target: None,
+            nlink: 1,
+            canonical_inode_id: None,
+            xattrs: meta.xattrs.clone(),
         },
         NodeKind::Symlink => PfsEntry {
             path: rel_path,
@@ -179,6 +182,9 @@ fn entry_from_inode_meta(
             ctime_ns: meta.ctime_ns,
             extents: Vec::new(),
             symlink_target: meta.symlink_target.clone(),
+            nlink: meta.nlink,
+            canonical_inode_id: Some(meta.id.0),
+            xattrs: meta.xattrs.clone(),
         },
         NodeKind::File => {
             let payload = bytes.unwrap_or(&[]);
@@ -195,6 +201,9 @@ fn entry_from_inode_meta(
                 ctime_ns: meta.ctime_ns,
                 extents,
                 symlink_target: None,
+                nlink: meta.nlink,
+                canonical_inode_id: Some(meta.id.0),
+                xattrs: meta.xattrs.clone(),
             }
         }
     }
@@ -206,7 +215,8 @@ fn collect_commit_entries(
     data: &mut DataSegmentBuilder,
 ) -> FsResult<Vec<PfsEntry>> {
     let mut entries = Vec::new();
-    collect_commit_dir_rec(core, commit_id, ROOT_INODE_ID, "", &mut entries, data)?;
+    let mut seen_inodes: HashMap<InodeId, (u64, Vec<PfsExtentSlice>)> = HashMap::new();
+    collect_commit_dir_rec(core, commit_id, ROOT_INODE_ID, "", &mut entries, data, &mut seen_inodes)?;
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(entries)
 }
@@ -218,6 +228,7 @@ fn collect_commit_dir_rec(
     prefix: &str,
     out: &mut Vec<PfsEntry>,
     data: &mut DataSegmentBuilder,
+    seen_inodes: &mut HashMap<InodeId, (u64, Vec<PfsExtentSlice>)>,
 ) -> FsResult<()> {
     let mut children = Vec::new();
     let mut cookie = None;
@@ -248,14 +259,35 @@ fn collect_commit_dir_rec(
         match meta.kind {
             NodeKind::Dir => {
                 out.push(entry_from_inode_meta(rel.clone(), &meta, None, data));
-                collect_commit_dir_rec(core, commit_id, d.inode_id, &rel, out, data)?;
+                collect_commit_dir_rec(core, commit_id, d.inode_id, &rel, out, data, seen_inodes)?;
             }
             NodeKind::Symlink => {
                 out.push(entry_from_inode_meta(rel, &meta, None, data));
             }
             NodeKind::File => {
-                let bytes = read_commit_inode_bytes(core, &meta)?;
-                out.push(entry_from_inode_meta(rel, &meta, Some(&bytes), data));
+                if let Some((sz, exts)) = seen_inodes.get(&meta.id) {
+                    out.push(PfsEntry {
+                        path: rel,
+                        kind: PfsEntryKind::File,
+                        mode: meta.mode,
+                        uid: meta.uid,
+                        gid: meta.gid,
+                        size: *sz,
+                        atime_ns: meta.atime_ns,
+                        mtime_ns: meta.mtime_ns,
+                        ctime_ns: meta.ctime_ns,
+                        extents: exts.clone(),
+                        symlink_target: None,
+                        nlink: meta.nlink,
+                        canonical_inode_id: Some(meta.id.0),
+                        xattrs: meta.xattrs.clone(),
+                    });
+                } else {
+                    let bytes = read_commit_inode_bytes(core, &meta)?;
+                    let entry = entry_from_inode_meta(rel, &meta, Some(&bytes), data);
+                    seen_inodes.insert(meta.id, (entry.size, entry.extents.clone()));
+                    out.push(entry);
+                }
             }
         }
     }
@@ -268,7 +300,8 @@ fn collect_branch_entries(
     data: &mut DataSegmentBuilder,
 ) -> FsResult<Vec<PfsEntry>> {
     let mut entries = Vec::new();
-    collect_branch_dir_rec(core, branch_id, ROOT_INODE_ID, "", &mut entries, data)?;
+    let mut seen_inodes: HashMap<InodeId, (u64, Vec<PfsExtentSlice>)> = HashMap::new();
+    collect_branch_dir_rec(core, branch_id, ROOT_INODE_ID, "", &mut entries, data, &mut seen_inodes)?;
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(entries)
 }
@@ -280,6 +313,7 @@ fn collect_branch_dir_rec(
     prefix: &str,
     out: &mut Vec<PfsEntry>,
     data: &mut DataSegmentBuilder,
+    seen_inodes: &mut HashMap<InodeId, (u64, Vec<PfsExtentSlice>)>,
 ) -> FsResult<()> {
     let mut children = Vec::new();
     let mut cookie = None;
@@ -310,14 +344,35 @@ fn collect_branch_dir_rec(
         match meta.kind {
             NodeKind::Dir => {
                 out.push(entry_from_inode_meta(rel.clone(), &meta, None, data));
-                collect_branch_dir_rec(core, branch_id, d.inode_id, &rel, out, data)?;
+                collect_branch_dir_rec(core, branch_id, d.inode_id, &rel, out, data, seen_inodes)?;
             }
             NodeKind::Symlink => {
                 out.push(entry_from_inode_meta(rel, &meta, None, data));
             }
             NodeKind::File => {
-                let bytes = read_branch_inode_bytes(core, branch_id, &meta)?;
-                out.push(entry_from_inode_meta(rel, &meta, Some(&bytes), data));
+                if let Some((sz, exts)) = seen_inodes.get(&meta.id) {
+                    out.push(PfsEntry {
+                        path: rel,
+                        kind: PfsEntryKind::File,
+                        mode: meta.mode,
+                        uid: meta.uid,
+                        gid: meta.gid,
+                        size: *sz,
+                        atime_ns: meta.atime_ns,
+                        mtime_ns: meta.mtime_ns,
+                        ctime_ns: meta.ctime_ns,
+                        extents: exts.clone(),
+                        symlink_target: None,
+                        nlink: meta.nlink,
+                        canonical_inode_id: Some(meta.id.0),
+                        xattrs: meta.xattrs.clone(),
+                    });
+                } else {
+                    let bytes = read_branch_inode_bytes(core, branch_id, &meta)?;
+                    let entry = entry_from_inode_meta(rel, &meta, Some(&bytes), data);
+                    seen_inodes.insert(meta.id, (entry.size, entry.extents.clone()));
+                    out.push(entry);
+                }
             }
         }
     }
@@ -367,6 +422,9 @@ fn collect_workspace_entries_rec(
                     ctime_ns: st.ctime_ns,
                     extents: Vec::new(),
                     symlink_target: None,
+                    nlink: 1,
+                    canonical_inode_id: None,
+                    xattrs: collect_provider_xattrs(provider, ws, sess, &abs_path),
                 });
                 collect_workspace_entries_rec(provider, ws, sess, &child_rel, out, data)?;
             }
@@ -384,6 +442,9 @@ fn collect_workspace_entries_rec(
                     ctime_ns: st.ctime_ns,
                     extents: Vec::new(),
                     symlink_target: Some(target),
+                    nlink: st.nlink,
+                    canonical_inode_id: Some(st.id.0),
+                    xattrs: collect_provider_xattrs(provider, ws, sess, &abs_path),
                 });
             }
             NodeKind::File => {
@@ -401,6 +462,9 @@ fn collect_workspace_entries_rec(
                     ctime_ns: st.ctime_ns,
                     extents,
                     symlink_target: None,
+                    nlink: st.nlink,
+                    canonical_inode_id: Some(st.id.0),
+                    xattrs: collect_provider_xattrs(provider, ws, sess, &abs_path),
                 });
             }
         }
@@ -471,6 +535,9 @@ fn collect_host_dir_rec(
                 ctime_ns,
                 extents: Vec::new(),
                 symlink_target: Some(target),
+                nlink: 1,
+                canonical_inode_id: None,
+                xattrs: BTreeMap::new(),
             });
         } else if meta.is_dir() {
             out.push(PfsEntry {
@@ -485,6 +552,9 @@ fn collect_host_dir_rec(
                 ctime_ns,
                 extents: Vec::new(),
                 symlink_target: None,
+                nlink: 1,
+                canonical_inode_id: None,
+                xattrs: BTreeMap::new(),
             });
             collect_host_dir_rec(root, &path, out, data)?;
         } else if meta.is_file() {
@@ -502,10 +572,61 @@ fn collect_host_dir_rec(
                 ctime_ns,
                 extents,
                 symlink_target: None,
+                nlink: host_nlink(&meta),
+                canonical_inode_id: host_canonical_ino(&meta),
+                xattrs: BTreeMap::new(),
             });
         }
     }
     Ok(())
+}
+
+fn collect_provider_xattrs(
+    provider: &dyn FilesystemProvider,
+    ws: &Workspace,
+    sess: &Session,
+    abs_path: &str,
+) -> BTreeMap<String, Vec<u8>> {
+    let mut map = BTreeMap::new();
+    if let Ok(keys) = provider.listxattr(ws, sess, abs_path) {
+        for k in keys {
+            if let Ok(v) = provider.getxattr(ws, sess, abs_path, &k) {
+                map.insert(k, v);
+            }
+        }
+    }
+    map
+}
+
+fn host_nlink(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.nlink() as u32).max(1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        1
+    }
+}
+
+fn host_canonical_ino(meta: &fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            // Mix dev & ino into a non-zero 64-bit canonical id for hardlink grouping.
+            Some(meta.ino() ^ (meta.dev().rotate_left(32)))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
 }
 
 fn finalize_export(

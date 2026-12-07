@@ -1,7 +1,8 @@
 use fs_core::{
-    BranchId, CapabilitySet, CommitId, CommitOutcome, DurabilityMode, FsError, FsResult,
-    HoopaCore, MetaOp, MutationPlan, OperationId, PortabilityProfile, QuotaConfig, ROOT_INODE_ID,
-    SessionId, SetAttr, SyncAnchor, VolumeId, WorkspaceId, now_unix_ns,
+    BranchId, CapabilitySet, CommitId, CommitOutcome, DurabilityMode, FilesystemProvider, FsError,
+    FsResult, HoopaCore, MetaOp, MutationPlan, OperationId, PortabilityProfile, QuotaConfig,
+    ROOT_INODE_ID, SessionId, SetAttr, SyncAnchor, VolumeId, WorkspaceId, XattrSetFlags,
+    now_unix_ns,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -257,8 +258,20 @@ fn materialize_tree_into_branch(
             },
             dir.ctime_ns.max(1),
         )?;
+        for (k, v) in &dir.xattrs {
+            core.fs().as_ref().setxattr(
+                &ws,
+                &sess,
+                &abs,
+                k,
+                v,
+                XattrSetFlags::Default,
+                dir.ctime_ns.max(1),
+            )?;
+        }
     }
 
+    let mut restored_inodes: HashMap<u64, String> = HashMap::new();
     for entry in tree.entries.iter().filter(|e| e.kind != PfsEntryKind::Dir) {
         if let Some((parent, _)) = entry.path.rsplit_once('/') {
             ensure_parent_dirs(
@@ -276,6 +289,12 @@ fn materialize_tree_into_branch(
         match entry.kind {
             PfsEntryKind::Dir => {}
             PfsEntryKind::Symlink => {
+                if let Some(cid) = entry.canonical_inode_id {
+                    if let Some(first_abs) = restored_inodes.get(&cid) {
+                        core.fs().as_ref().link(&ws, &sess, first_abs, &abs)?;
+                        continue;
+                    }
+                }
                 let target = entry.symlink_target.as_deref().ok_or_else(|| {
                     FsError::CorruptionDetected("missing symlink target".into())
                 })?;
@@ -307,6 +326,7 @@ fn materialize_tree_into_branch(
                     meta.atime_ns = entry.atime_ns;
                     meta.mtime_ns = entry.mtime_ns;
                     meta.ctime_ns = entry.ctime_ns;
+                    meta.xattrs = entry.xattrs.clone();
                     let op_id = OperationId(RESTORE_OP_SEQ.fetch_add(1, Ordering::Relaxed));
                     let ops = vec![MetaOp::PutInode(meta)];
                     let digest = MutationPlan::compute_digest(branch_id, branch.epoch, &[], &ops);
@@ -329,8 +349,17 @@ fn materialize_tree_into_branch(
                         return Err(FsError::Conflict(reason));
                     }
                 }
+                if let Some(cid) = entry.canonical_inode_id {
+                    restored_inodes.insert(cid, abs);
+                }
             }
             PfsEntryKind::File => {
+                if let Some(cid) = entry.canonical_inode_id {
+                    if let Some(first_abs) = restored_inodes.get(&cid) {
+                        core.fs().as_ref().link(&ws, &sess, first_abs, &abs)?;
+                        continue;
+                    }
+                }
                 let bytes = read_entry_payload(entry, data_buf)?;
                 let now = entry.ctime_ns.max(1);
                 core.fs()
@@ -351,6 +380,20 @@ fn materialize_tree_into_branch(
                     },
                     now,
                 )?;
+                for (k, v) in &entry.xattrs {
+                    core.fs().as_ref().setxattr(
+                        &ws,
+                        &sess,
+                        &abs,
+                        k,
+                        v,
+                        XattrSetFlags::Default,
+                        now,
+                    )?;
+                }
+                if let Some(cid) = entry.canonical_inode_id {
+                    restored_inodes.insert(cid, abs);
+                }
             }
         }
     }
@@ -758,10 +801,23 @@ pub fn restore_to_directory(
             fs::create_dir_all(&p).map_err(|e| FsError::Io(e.to_string()))?;
             entries_restored += 1;
         }
+        let mut restored_host_inodes: HashMap<u64, std::path::PathBuf> = HashMap::new();
         for entry in tree.entries.iter().filter(|e| e.kind == PfsEntryKind::File) {
             let p = stage_dir.join(&entry.path);
             if let Some(dp) = p.parent() {
                 fs::create_dir_all(dp).map_err(|e| FsError::Io(e.to_string()))?;
+            }
+            if let Some(cid) = entry.canonical_inode_id {
+                if let Some(first_path) = restored_host_inodes.get(&cid) {
+                    fs::hard_link(first_path, &p).map_err(|e| {
+                        FsError::PortabilityViolation(format!(
+                            "host hardlink unsupported for {}: {e}",
+                            entry.path
+                        ))
+                    })?;
+                    entries_restored += 1;
+                    continue;
+                }
             }
             let bytes = read_entry_payload(entry, &data_buf)?;
             let mut f = OpenOptions::new()
@@ -778,6 +834,9 @@ pub fn restore_to_directory(
                 use std::os::unix::fs::PermissionsExt;
                 let perms = fs::Permissions::from_mode(entry.mode & 0o7777);
                 fs::set_permissions(&p, perms).map_err(|e| FsError::Io(e.to_string()))?;
+            }
+            if let Some(cid) = entry.canonical_inode_id {
+                restored_host_inodes.insert(cid, p.clone());
             }
             bytes_restored += bytes.len() as u64;
             entries_restored += 1;
@@ -880,7 +939,7 @@ mod tests {
     };
     use crate::lazy_mount::PortableImageLower;
     use fs_core::{
-        DurabilityMode, FilesystemProfile, FilesystemProvider, FrozenLower, INLINE_THRESHOLD_DEFAULT, LayoutConfig,
+        DurabilityMode, FilesystemProfile, FrozenLower, INLINE_THRESHOLD_DEFAULT, LayoutConfig,
         OverlayCopyUpMode, PoolId, PoolReservesConfig,
     };
     use fs_storage::{MetadataBackendKind, PoolOpenOptions, StorageBackendKind, open_pool};
@@ -1164,5 +1223,165 @@ mod tests {
         assert_eq!(ok.entries_restored, 3);
         assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"alpha");
         assert_eq!(fs::read(dst.join("nested/b.txt")).unwrap(), b"beta");
+    }
+
+    #[test]
+    fn pfs_hardlink_xattr_export_restore_pool_and_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = make_pack_core(&tmp.path().join("src_pool"));
+        let (main_br, _) = core.init_volume(VolumeId(1), 0o755).unwrap();
+        let ws = core.open_workspace(
+            WorkspaceId(1),
+            VolumeId(1),
+            main_br,
+            ROOT_INODE_ID,
+            PortabilityProfile::Portable,
+            CapabilitySet::read_write(),
+            QuotaConfig::default(),
+            false,
+        );
+        let sess = core.new_session(SessionId(1), WorkspaceId(1), "test");
+
+        core.fs().mkdir(&ws, &sess, "/dir", 0o755, 10).unwrap();
+        core.fs()
+            .as_ref()
+            .setxattr(
+                &ws,
+                &sess,
+                "/dir",
+                "user.dir_tag",
+                b"dir-meta",
+                XattrSetFlags::Create,
+                11,
+            )
+        .unwrap();
+        let payload = b"shared-hardlink-payload-0123456789";
+        core.fs()
+            .write_file(&ws, &sess, "/dir/a.txt", payload, 12)
+            .unwrap();
+        core.fs()
+            .as_ref()
+            .setxattr(
+                &ws,
+                &sess,
+                "/dir/a.txt",
+                "user.role",
+                b"canonical",
+                XattrSetFlags::Create,
+                13,
+            )
+            .unwrap();
+        core.fs()
+            .as_ref()
+            .link(&ws, &sess, "/dir/a.txt", "/dir/b.txt")
+            .unwrap();
+        core.ver()
+            .publish_commit(
+                main_br,
+                Some("hl-xattr".into()),
+                fs_core::ChangeSummary::default(),
+                14,
+            )
+            .unwrap();
+
+        let pfs_path = tmp.path().join("hl.pfs");
+        let rep = export_branch(&core, VolumeId(1), main_br, &pfs_path, &ExportOptions::default())
+            .unwrap();
+        assert_eq!(rep.manifest.total_unique_data_bytes, payload.len() as u64);
+
+        let inspected = inspect_image(&pfs_path).unwrap();
+        assert_ne!(
+            inspected.header.compat_features & crate::format::FEATURE_COMPAT_HARDLINK_XATTR,
+            0
+        );
+        assert_eq!(inspected.header.data_len, payload.len() as u64);
+
+        // 1. Restore to fresh pool: verifies INV-007 nlink==2, shared inode_id, xattrs, verify_integrity()
+        let dst_core = make_pack_core(&tmp.path().join("dst_pool"));
+        restore_to_pool(
+            &pfs_path,
+            &dst_core,
+            &RestoreOptions {
+                overwrite: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        dst_core.meta().verify_integrity().unwrap();
+
+        let dst_ws = dst_core.open_workspace(
+            WorkspaceId(2),
+            VolumeId(1),
+            main_br,
+            ROOT_INODE_ID,
+            PortabilityProfile::Native,
+            CapabilitySet::read_write(),
+            QuotaConfig::default(),
+            false,
+        );
+        let dst_sess = dst_core.new_session(SessionId(2), WorkspaceId(2), "verify");
+        let sa = dst_core.fs().stat(&dst_ws, &dst_sess, "/dir/a.txt").unwrap();
+        let sb = dst_core.fs().stat(&dst_ws, &dst_sess, "/dir/b.txt").unwrap();
+        assert_eq!(sa.id, sb.id);
+        assert_eq!(sa.nlink, 2);
+        assert_eq!(
+            dst_core
+                .fs()
+                .as_ref()
+                .getxattr(&dst_ws, &dst_sess, "/dir", "user.dir_tag")
+                .unwrap(),
+            b"dir-meta"
+        );
+        assert_eq!(
+            dst_core
+                .fs()
+                .as_ref()
+                .getxattr(&dst_ws, &dst_sess, "/dir/b.txt", "user.role")
+                .unwrap(),
+            b"canonical"
+        );
+
+        // 2. Restore to host directory: verifies host hardlink identity
+        let host_dir = tmp.path().join("host_out");
+        restore_to_directory(&pfs_path, &host_dir, &RestoreOptions::default()).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(host_dir.join("dir/a.txt"))
+            .unwrap()
+            .write_all(b"!")
+            .unwrap();
+        let read_b = fs::read(host_dir.join("dir/b.txt")).unwrap();
+        assert!(read_b.ends_with(b"!"), "host hardlinks must share underlying file");
+
+        // 3. PortableImageLower shares lower_ino and serves xattrs
+        let lower = Arc::new(PortableImageLower::open(&pfs_path, ImageViewSelector::Default).unwrap());
+        let dir_ino = lower.lookup(ROOT_INODE_ID, "dir").unwrap().unwrap();
+        let a_ino = lower.lookup(dir_ino, "a.txt").unwrap().unwrap();
+        let b_ino = lower.lookup(dir_ino, "b.txt").unwrap().unwrap();
+        assert_eq!(a_ino, b_ino);
+        assert_eq!(lower.getxattr(dir_ino, "user.dir_tag").unwrap(), b"dir-meta");
+        assert_eq!(lower.getxattr(a_ino, "user.role").unwrap(), b"canonical");
+        assert_eq!(lower.listxattr(a_ino).unwrap(), vec!["user.role".to_string()]);
+    }
+
+    #[test]
+    fn pfs_legacy_entry_backward_compat_defaults() {
+        let legacy_json = r#"{
+            "path": "old.txt",
+            "kind": "file",
+            "mode": 420,
+            "uid": 0,
+            "gid": 0,
+            "size": 0,
+            "atime_ns": 1,
+            "mtime_ns": 2,
+            "ctime_ns": 3,
+            "extents": [],
+            "symlink_target": null
+        }"#;
+        let parsed: PfsEntry = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.nlink, 1);
+        assert_eq!(parsed.canonical_inode_id, None);
+        assert!(parsed.xattrs.is_empty());
     }
 }

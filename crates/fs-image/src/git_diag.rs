@@ -501,6 +501,9 @@ mod tests {
 
         let pfs_entries = vec![
             PfsEntry {
+                nlink: 1,
+                canonical_inode_id: None,
+                xattrs: std::collections::BTreeMap::new(),
                 path: ".git".into(),
                 kind: PfsEntryKind::Dir,
                 mode: 0o755,
@@ -514,6 +517,9 @@ mod tests {
                 symlink_target: None,
             },
             PfsEntry {
+                nlink: 1,
+                canonical_inode_id: None,
+                xattrs: std::collections::BTreeMap::new(),
                 path: ".gitmodules".into(),
                 kind: PfsEntryKind::File,
                 mode: 0o644,

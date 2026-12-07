@@ -772,6 +772,9 @@ mod tests {
 
     fn file_entry(path: &str) -> PfsEntry {
         PfsEntry {
+            nlink: 1,
+            canonical_inode_id: None,
+            xattrs: std::collections::BTreeMap::new(),
             path: path.to_string(),
             kind: PfsEntryKind::File,
             mode: 0o644,
@@ -788,6 +791,9 @@ mod tests {
 
     fn symlink_entry(path: &str, target: &str) -> PfsEntry {
         PfsEntry {
+            nlink: 1,
+            canonical_inode_id: None,
+            xattrs: std::collections::BTreeMap::new(),
             path: path.to_string(),
             kind: PfsEntryKind::Symlink,
             mode: 0o777,

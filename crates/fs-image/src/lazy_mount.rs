@@ -32,6 +32,7 @@ struct IndexedNode {
     meta: LowerNodeMeta,
     extents: Vec<PfsExtentSlice>,
     children: BTreeMap<String, InodeId>,
+    xattrs: BTreeMap<String, Vec<u8>>,
 }
 
 struct BlockCache {
@@ -309,6 +310,16 @@ impl FrozenLower for PortableImageLower {
 
         Ok(Bytes::from(out))
     }
+
+    fn getxattr(&self, lower_ino: InodeId, name: &str) -> FsResult<Vec<u8>> {
+        let node = self.nodes.get(&lower_ino).ok_or(FsError::NotFound)?;
+        node.xattrs.get(name).cloned().ok_or(FsError::NotFound)
+    }
+
+    fn listxattr(&self, lower_ino: InodeId) -> FsResult<Vec<String>> {
+        let node = self.nodes.get(&lower_ino).ok_or(FsError::NotFound)?;
+        Ok(node.xattrs.keys().cloned().collect())
+    }
 }
 
 pub use crate::format::ImageViewSelector;
@@ -553,13 +564,13 @@ fn build_inode_index(
             },
             extents: Vec::new(),
             children: BTreeMap::new(),
+            xattrs: BTreeMap::new(),
         },
     );
 
     let mut next_ino = ROOT_INODE_ID.0 + 1;
+    let mut cid_to_ino: HashMap<u64, InodeId> = HashMap::new();
     for (path, opt_entry) in path_map {
-        let ino = InodeId(next_ino);
-        next_ino += 1;
 
         let (parent_ino, name) = match path.rsplit_once('/') {
             Some((parent_path, leaf)) => {
@@ -574,6 +585,28 @@ fn build_inode_index(
             None => (ROOT_INODE_ID, path.clone()),
         };
 
+        let cid_to_record = if let Some(e) = &opt_entry {
+            if e.kind != PfsEntryKind::Dir {
+                if let Some(cid) = e.canonical_inode_id {
+                    if let Some(&existing_ino) = cid_to_ino.get(&cid) {
+                        path_to_ino.insert(path, existing_ino);
+                        if let Some(parent_node) = nodes.get_mut(&parent_ino) {
+                            parent_node.children.insert(name, existing_ino);
+                        }
+                        continue;
+                    }
+                    Some(cid)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ino = InodeId(next_ino);
+        next_ino += 1;
         let node = match opt_entry {
             Some(e) => {
                 let kind = match e.kind {
@@ -611,6 +644,7 @@ fn build_inode_index(
                         symlink_target: e.symlink_target.clone(),
                     },
                     extents,
+                    xattrs: e.xattrs.clone(),
                     children: BTreeMap::new(),
                 }
             }
@@ -628,11 +662,15 @@ fn build_inode_index(
                     symlink_target: None,
                 },
                 extents: Vec::new(),
+                xattrs: BTreeMap::new(),
                 children: BTreeMap::new(),
             },
         };
 
         nodes.insert(ino, node);
+        if let Some(cid) = cid_to_record {
+            cid_to_ino.insert(cid, ino);
+        }
         path_to_ino.insert(path, ino);
         if let Some(parent_node) = nodes.get_mut(&parent_ino) {
             parent_node.children.insert(name, ino);
@@ -682,6 +720,9 @@ mod tests {
                 }]
             },
             symlink_target: None,
+            nlink: 1,
+            canonical_inode_id: None,
+            xattrs: BTreeMap::new(),
         }
     }
 
@@ -698,6 +739,9 @@ mod tests {
             ctime_ns: mtime_ns,
             extents: Vec::new(),
             symlink_target: None,
+            nlink: 1,
+            canonical_inode_id: None,
+            xattrs: BTreeMap::new(),
         }
     }
 
@@ -783,6 +827,9 @@ mod tests {
                 },
             ],
             symlink_target: None,
+            nlink: 1,
+            canonical_inode_id: None,
+            xattrs: BTreeMap::new(),
         };
 
         let tree = PfsTree {
