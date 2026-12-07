@@ -25,6 +25,7 @@ pub use io::{HandleFastPath, HandleRegistry, OpenHandle};
 pub use isolation::{
     CapabilityRegistry, CapabilitySet, DualTrackQuota, Namespace, OpPermitGuard, QuotaConfig,
     RequiredCap, Session, Workspace, WorkspaceQuotaUsage,
+    IoThrottle, ThrottleBuckets,
 };
 pub use layout::{FileLayoutEngine, LayoutConfig, OverlayCopyUpMode};
 pub use maintenance::{
@@ -32,8 +33,11 @@ pub use maintenance::{
     ReaderPinRegistry, ScrubEngine, ScrubReport,
 };
 pub use pool::{CoreConfig, HoopaCore, now_unix_ns};
-pub use profile::{BackendCapabilities, FilesystemProfile, PortabilityProfile};
+pub use profile::{
+    BackendCapabilities, FilesystemProfile, PortabilityProfile, ProviderCapabilities,
+};
 pub use provider::{
+    AdvisoryLockManager,
     BatchOp, FilesystemProvider, FrozenLower, LowerNodeMeta, LowerOrigin, ManagedProvider,
     OverlayProvider, SetAttr, SnapshotLower, batch_write, execute_apply_batch,
 };
@@ -47,6 +51,8 @@ pub use traits::{
 pub use transaction::{TxgConfig, TxgCoordinator, TxgRecord, TxgState};
 pub use version::{EphemeralCheckpointRecord, VersionEngine};
 pub use types::{
+    AdvisoryLockKind, ContainmentLevel, ContainmentPolicy, FallocateMode, MAX_NLINK, PosixLockRange,
+    SeekWhence, ThrottleConfig, ThrottleMode, XattrLimits, XattrSetFlags,
     AtimePolicy, BlobId, BlobState, BranchEpoch, BranchId, CheckpointId, CommitId, ContentRevision,
     DEFAULT_CHUNK_SIZE, Dentry, DurabilityMode, ExtentEntry, FileStat, Generation, HandleId,
     INLINE_THRESHOLD_DEFAULT, INLINE_THRESHOLD_MAX, InodeId, InodeMeta, LocationGeneration,

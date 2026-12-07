@@ -1,3 +1,4 @@
+use crate::types::ContainmentLevel;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FsError, FsResult};
@@ -22,6 +23,32 @@ impl Default for BackendCapabilities {
             supports_compaction: false,
             supports_ephemeral_checkpoints: true,
             supports_snapshots: true,
+        }
+    }
+}
+
+/// Explicit provider-level capability declaration (`INV-025`, `ADR-0015`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCapabilities {
+    pub containment_level: ContainmentLevel,
+    pub supports_hardlink: bool,
+    pub supports_sparse: bool,
+    pub supports_xattr: bool,
+    pub supports_advisory_locks: bool,
+    pub supports_mmap_under_strict_coherence: bool,
+    pub supports_versioning: bool,
+}
+
+impl Default for ProviderCapabilities {
+    fn default() -> Self {
+        Self {
+            containment_level: ContainmentLevel::None,
+            supports_hardlink: true,
+            supports_sparse: true,
+            supports_xattr: true,
+            supports_advisory_locks: true,
+            supports_mmap_under_strict_coherence: false,
+            supports_versioning: true,
         }
     }
 }

@@ -6,7 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cache::DirtyBufferManager;
 use crate::error::{FsError, FsResult};
-use crate::isolation::{CapabilityRegistry, CapabilitySet, DualTrackQuota, RequiredCap};
+use crate::isolation::{
+    CapabilityRegistry, CapabilitySet, DualTrackQuota, HandleThrottleLease, IoThrottle,
+    RequiredCap, ThrottleBuckets,
+};
+use crate::provider::advisory_lock::AdvisoryLockManager;
 use crate::layout::{FileLayoutEngine, OverlayCopyUpMode};
 use crate::provider::lower::FrozenLower;
 use crate::traits::{CommitOutcome, MetaOp, MutationPlan, ReadCheck, SharedMetadataStore};
@@ -28,11 +32,41 @@ pub struct OpenHandle {
     pub generation: Generation,
     pub flags: OpenFlags,
     pub caps: CapabilitySet,
+    pub throttle_bucket: Option<Arc<ThrottleBuckets>>,
+    pub throttle_epoch: u64,
+}
+
+/// Stack-allocated copyable handle metadata for lock-free/zero-`Arc`-clone IO fast paths.
+#[derive(Debug, Clone, Copy)]
+struct HandleView {
+    workspace_id: WorkspaceId,
+    branch_id: BranchId,
+    branch_epoch: BranchEpoch,
+    inode_id: InodeId,
+    flags: OpenFlags,
+}
+
+impl From<&OpenHandle> for HandleView {
+    #[inline]
+    fn from(h: &OpenHandle) -> Self {
+        Self {
+            workspace_id: h.workspace_id,
+            branch_id: h.branch_id,
+            branch_epoch: h.branch_epoch,
+            inode_id: h.inode_id,
+            flags: h.flags,
+        }
+    }
+}
+
+struct HandleSlot {
+    handle: OpenHandle,
+    lease: HandleThrottleLease,
 }
 
 #[derive(Default)]
 struct HandleRegistryInner {
-    handles: HashMap<HandleId, OpenHandle>,
+    handles: HashMap<HandleId, HandleSlot>,
     inode_refcounts: HashMap<(BranchId, InodeId), usize>,
     open_unlinked: HashSet<(BranchId, InodeId)>,
 }
@@ -43,11 +77,21 @@ struct HandleRegistryInner {
 pub struct HandleRegistry {
     inner: Mutex<HandleRegistryInner>,
     next_id: AtomicU64,
+    locks: Arc<AdvisoryLockManager>,
+    throttle: RwLock<Option<Arc<IoThrottle>>>,
 }
 
 impl HandleRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn locks(&self) -> &Arc<AdvisoryLockManager> {
+        &self.locks
+    }
+
+    pub fn attach_throttle(&self, throttle: Arc<IoThrottle>) {
+        *self.throttle.write() = Some(throttle);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -63,6 +107,12 @@ impl HandleRegistry {
         caps: CapabilitySet,
     ) -> OpenHandle {
         let id = HandleId(self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
+        let throttle_cache = self
+            .throttle
+            .read()
+            .as_ref()
+            .map(|t| t.resolve_handle_cache(workspace_id))
+            .unwrap_or((None, 0));
         let h = OpenHandle {
             id,
             workspace_id,
@@ -73,9 +123,17 @@ impl HandleRegistry {
             generation,
             flags,
             caps,
+            throttle_bucket: throttle_cache.0,
+            throttle_epoch: throttle_cache.1,
         };
         let mut g = self.inner.lock();
-        g.handles.insert(id, h.clone());
+        g.handles.insert(
+            id,
+            HandleSlot {
+                handle: h.clone(),
+                lease: HandleThrottleLease::default(),
+            },
+        );
         *g.inode_refcounts.entry((branch_id, inode_id)).or_insert(0) += 1;
         h
     }
@@ -85,7 +143,7 @@ impl HandleRegistry {
             .lock()
             .handles
             .get(&id)
-            .cloned()
+            .map(|s| s.handle.clone())
             .ok_or(FsError::NotFound)
     }
 
@@ -104,6 +162,79 @@ impl HandleRegistry {
             )));
         }
         Ok(h)
+    }
+
+    #[inline]
+    fn resolve_validated_handle<'a>(
+        handles: &'a mut HashMap<HandleId, HandleSlot>,
+        id: HandleId,
+        scope: Option<(WorkspaceId, SessionId)>,
+        caps: &CapabilityRegistry,
+        req: RequiredCap,
+    ) -> FsResult<&'a mut HandleSlot> {
+        let slot = handles.get_mut(&id).ok_or(FsError::NotFound)?;
+        let h = &slot.handle;
+        if let Some((ws_id, sess_id)) = scope {
+            if h.workspace_id != ws_id || h.session_id != sess_id {
+                return Err(FsError::PermissionDenied(format!(
+                    "handle {:?} belongs to ({:?}, {:?}), not ({:?}, {:?})",
+                    id, h.workspace_id, h.session_id, ws_id, sess_id
+                )));
+            }
+        }
+        caps.check(h.workspace_id, h.session_id, &h.caps, req)?;
+        if req == RequiredCap::Read && !h.flags.read {
+            return Err(FsError::PermissionDenied("handle not opened for read".into()));
+        }
+        if req == RequiredCap::Write && !h.flags.write {
+            return Err(FsError::PermissionDenied("handle not opened for write".into()));
+        }
+        Ok(slot)
+    }
+
+    /// Copies `HandleView` without cloning `Arc<ThrottleBuckets>` and checks bounded
+    /// per-handle throttle lease (0 atomics per hit under high-throughput quotas).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn get_view_and_check_throttle(
+        &self,
+        id: HandleId,
+        scope: Option<(WorkspaceId, SessionId)>,
+        caps: &CapabilityRegistry,
+        req: RequiredCap,
+        throttle: &IoThrottle,
+        is_write: bool,
+        bytes: usize,
+    ) -> FsResult<(HandleView, Result<bool, FsError>)> {
+        let mut g = self.inner.lock();
+        let slot = Self::resolve_validated_handle(&mut g.handles, id, scope, caps, req)?;
+        let view = HandleView::from(&slot.handle);
+        let fast_res = match throttle.check_handle_sync_leased(
+            view.workspace_id,
+            slot.handle.throttle_bucket.as_deref(),
+            slot.handle.throttle_epoch,
+            &mut slot.lease,
+            is_write,
+            bytes,
+        ) {
+            Some(Ok(())) => Ok(true),
+            Some(Err(e)) => Err(e),
+            None => Ok(false),
+        };
+        Ok((view, fast_res))
+    }
+
+    #[inline]
+    fn get_view(
+        &self,
+        id: HandleId,
+        scope: Option<(WorkspaceId, SessionId)>,
+        caps: &CapabilityRegistry,
+        req: RequiredCap,
+    ) -> FsResult<HandleView> {
+        let mut g = self.inner.lock();
+        let slot = Self::resolve_validated_handle(&mut g.handles, id, scope, caps, req)?;
+        Ok(HandleView::from(&slot.handle))
     }
 
     pub fn has_open_handles(&self, branch_id: BranchId, inode_id: InodeId) -> bool {
@@ -140,7 +271,7 @@ impl HandleRegistry {
     ) -> FsResult<(OpenHandle, bool)> {
         let mut g = self.inner.lock();
         if let Some((ws_id, sess_id)) = scope {
-            let existing = g.handles.get(&id).ok_or(FsError::NotFound)?;
+            let existing = &g.handles.get(&id).ok_or(FsError::NotFound)?.handle;
             if existing.workspace_id != ws_id || existing.session_id != sess_id {
                 return Err(FsError::PermissionDenied(format!(
                     "handle {:?} does not belong to ({:?}, {:?})",
@@ -148,7 +279,8 @@ impl HandleRegistry {
                 )));
             }
         }
-        let h = g.handles.remove(&id).ok_or(FsError::NotFound)?;
+        let mut slot = g.handles.remove(&id).ok_or(FsError::NotFound)?;
+        let h = slot.handle;
         let key = (h.branch_id, h.inode_id);
         let mut should_cleanup_unlinked = false;
         if let Some(cnt) = g.inode_refcounts.get_mut(&key) {
@@ -160,12 +292,23 @@ impl HandleRegistry {
                 }
             }
         }
+        drop(g);
+        self.locks.release_handle(h.branch_id, h.inode_id, h.id);
+        if let Some(t) = self.throttle.read().as_ref() {
+            t.refund_handle_lease(
+                h.throttle_bucket.as_deref(),
+                h.throttle_epoch,
+                &mut slot.lease,
+            );
+        }
         Ok((h, should_cleanup_unlinked))
     }
 
     pub fn on_branch_rollback(&self, branch_id: BranchId) {
         let mut g = self.inner.lock();
         g.open_unlinked.retain(|(b, _)| *b != branch_id);
+        drop(g);
+        self.locks.release_branch(branch_id);
     }
 
     pub fn active_pinned_inodes(&self) -> Vec<InodeId> {
@@ -173,7 +316,7 @@ impl HandleRegistry {
             .lock()
             .handles
             .values()
-            .map(|h| h.inode_id)
+            .map(|s| s.handle.inode_id)
             .collect()
     }
 }
@@ -190,6 +333,7 @@ pub struct HandleFastPath {
     quota: Arc<DualTrackQuota>,
     handles: Arc<HandleRegistry>,
     branch_lowers: RwLock<HashMap<BranchId, (Arc<dyn FrozenLower>, OverlayCopyUpMode)>>,
+    throttle: Arc<IoThrottle>,
 }
 
 impl HandleFastPath {
@@ -211,7 +355,18 @@ impl HandleFastPath {
             quota,
             handles,
             branch_lowers: RwLock::new(HashMap::new()),
+            throttle: Arc::new(IoThrottle::new()),
         }
+    }
+
+    pub fn with_throttle(mut self, throttle: Arc<IoThrottle>) -> Self {
+        self.handles.attach_throttle(throttle.clone());
+        self.throttle = throttle;
+        self
+    }
+
+    pub fn throttle(&self) -> &Arc<IoThrottle> {
+        &self.throttle
     }
 
     pub fn register_branch_lower(
@@ -267,6 +422,7 @@ impl HandleFastPath {
                     gid: lmeta.gid,
                     size: lmeta.size,
                     nlink: 1,
+                    xattrs: std::collections::BTreeMap::new(),
                     content_rev: ContentRevision(1),
                     attr_rev: 1,
                     atime_ns: lmeta.atime_ns,
@@ -294,7 +450,7 @@ impl HandleFastPath {
         Err(FsError::NotFound)
     }
 
-    fn validate_handle(&self, handle_id: HandleId, req: RequiredCap) -> FsResult<OpenHandle> {
+    fn validate_handle(&self, handle_id: HandleId, req: RequiredCap) -> FsResult<HandleView> {
         self.validate_handle_inner(handle_id, None, req)
     }
 
@@ -303,21 +459,40 @@ impl HandleFastPath {
         handle_id: HandleId,
         scope: Option<(WorkspaceId, SessionId)>,
         req: RequiredCap,
-    ) -> FsResult<OpenHandle> {
-        let h = match scope {
-            Some((ws_id, sess_id)) => self.handles.get_for_session(handle_id, ws_id, sess_id)?,
-            None => self.handles.get(handle_id)?,
-        };
+    ) -> FsResult<HandleView> {
+        let h = self.handles.get_view(handle_id, scope, &self.caps, req)?;
         let branch = self.meta.get_branch(h.branch_id)?.ok_or(FsError::NotFound)?;
         if branch.epoch != h.branch_epoch {
             return Err(FsError::StaleEpoch);
         }
-        self.caps.check(h.workspace_id, h.session_id, &h.caps, req)?;
-        if req == RequiredCap::Read && !h.flags.read {
-            return Err(FsError::PermissionDenied("handle not opened for read".into()));
+        Ok(h)
+    }
+
+    #[inline]
+    fn validate_handle_and_throttle(
+        &self,
+        handle_id: HandleId,
+        scope: Option<(WorkspaceId, SessionId)>,
+        req: RequiredCap,
+        is_write: bool,
+        bytes: usize,
+    ) -> FsResult<HandleView> {
+        let (h, throttle_res) = self.handles.get_view_and_check_throttle(
+            handle_id,
+            scope,
+            &self.caps,
+            req,
+            &self.throttle,
+            is_write,
+            bytes,
+        )?;
+        let branch = self.meta.get_branch(h.branch_id)?.ok_or(FsError::NotFound)?;
+        if branch.epoch != h.branch_epoch {
+            return Err(FsError::StaleEpoch);
         }
-        if req == RequiredCap::Write && !h.flags.write {
-            return Err(FsError::PermissionDenied("handle not opened for write".into()));
+        let checked = throttle_res?;
+        if !checked {
+            self.throttle.check_sync(h.workspace_id, is_write, bytes)?;
         }
         Ok(h)
     }
@@ -357,7 +532,13 @@ impl HandleFastPath {
         offset: u64,
         len: usize,
     ) -> FsResult<Bytes> {
-        let h = self.validate_handle_inner(handle_id, scope, RequiredCap::Read)?;
+        let h = self.validate_handle_and_throttle(
+            handle_id,
+            scope,
+            RequiredCap::Read,
+            false,
+            len,
+        )?;
         let _permit = self.quota.acquire_workspace_op_permit(h.workspace_id)?;
         let (meta, lower_entry) = self.resolve_meta_with_lower(h.branch_id, h.inode_id)?;
         if meta.kind != NodeKind::File {
@@ -416,7 +597,14 @@ impl HandleFastPath {
         scope: Option<(WorkspaceId, SessionId)>,
         ranges: &[(u64, usize)],
     ) -> FsResult<Vec<Bytes>> {
-        let h = self.validate_handle_inner(handle_id, scope, RequiredCap::Read)?;
+        let total_bytes: usize = ranges.iter().map(|&(_, l)| l).sum();
+        let h = self.validate_handle_and_throttle(
+            handle_id,
+            scope,
+            RequiredCap::Read,
+            false,
+            total_bytes,
+        )?;
         let _permit = self.quota.acquire_workspace_op_permit(h.workspace_id)?;
         let (meta, lower_entry) = self.resolve_meta_with_lower(h.branch_id, h.inode_id)?;
         if meta.kind != NodeKind::File {
@@ -459,7 +647,13 @@ impl HandleFastPath {
         offset: u64,
         data: &[u8],
     ) -> FsResult<usize> {
-        let h = self.validate_handle_inner(handle_id, scope, RequiredCap::Write)?;
+        let h = self.validate_handle_and_throttle(
+            handle_id,
+            scope,
+            RequiredCap::Write,
+            true,
+            data.len(),
+        )?;
         let _permit = self.quota.acquire_workspace_op_permit(h.workspace_id)?;
         let meta = self
             .meta
@@ -692,17 +886,26 @@ impl HandleFastPath {
         if branch.epoch != h.branch_epoch {
             return Ok(());
         }
-        let _ = self.dirty.take_inode(h.branch_id, h.inode_id);
+        let dirty_state = self.dirty.take_inode(h.branch_id, h.inode_id);
         let Some(meta) = self.meta.get_inode(h.branch_id, h.inode_id)? else {
             return Ok(());
         };
+        if meta.nlink > 0 {
+            return Ok(());
+        }
+        let eff = dirty_state
+            .map(|d| d.effective_size(meta.size))
+            .unwrap_or(meta.size);
         let mut ops = vec![MetaOp::DeleteInode(h.inode_id)];
         for ext in &meta.extents {
             ops.push(MetaOp::MarkBlobRetired(ext.blob_id));
         }
-        let checks = vec![ReadCheck::BranchEpochMatches(h.branch_id, branch.epoch)];
+        let checks = vec![
+            ReadCheck::BranchEpochMatches(h.branch_id, branch.epoch),
+            ReadCheck::InodeExists(h.inode_id, Some(meta.gen)),
+        ];
         let digest = MutationPlan::compute_digest(h.branch_id, branch.epoch, &checks, &ops);
-        let _ = self.txg.commit_txg(
+        let outcome = self.txg.commit_txg(
             MutationPlan {
                 op_id: self.txg.next_op_id(),
                 payload_digest: digest,
@@ -714,6 +917,11 @@ impl HandleFastPath {
             },
             vec![],
         )?;
+        if matches!(outcome, CommitOutcome::Committed { .. }) {
+            let _ = self
+                .quota
+                .check_and_adjust_logical(h.workspace_id, -(eff as i64), -1);
+        }
         Ok(())
     }
 }

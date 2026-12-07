@@ -1,10 +1,12 @@
 pub mod capability;
 pub mod namespace;
 pub mod quota;
+pub mod throttle;
 
 pub use capability::{CapabilityRegistry, CapabilitySet, RequiredCap};
 pub use namespace::Namespace;
 pub use quota::{DualTrackQuota, OpPermitGuard, QuotaConfig, WorkspaceQuotaUsage};
+pub use throttle::{HandleThrottleLease, IoThrottle, ThrottleBuckets};
 
 use crate::types::{BranchId, SessionId, VolumeId, WorkspaceId};
 

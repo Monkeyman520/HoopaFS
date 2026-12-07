@@ -18,7 +18,7 @@ impl ScrubReport {
     }
 }
 
-/// Integrity Scrub verifying metadata invariants (`INV-001`, `INV-003`, `nlink == 1`)
+/// Integrity Scrub verifying metadata invariants (`INV-001`, `INV-003`, `INV-007`)
 /// and physical blob `CRC32C` payloads.
 pub struct ScrubEngine {
     meta: SharedMetadataStore,

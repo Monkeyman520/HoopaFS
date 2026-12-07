@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 macro_rules! define_id {
     ($name:ident) => {
@@ -180,6 +181,8 @@ pub struct InodeMeta {
     pub overlay_opaque: bool,
     #[serde(default)]
     pub overlay_lower_ino: Option<InodeId>,
+    #[serde(default)]
+    pub xattrs: BTreeMap<String, Vec<u8>>,
 }
 
 impl InodeMeta {
@@ -205,6 +208,7 @@ impl InodeMeta {
             overlay_whiteout: false,
             overlay_opaque: false,
             overlay_lower_ino: None,
+            xattrs: BTreeMap::new(),
         }
     }
 
@@ -230,6 +234,7 @@ impl InodeMeta {
             overlay_whiteout: false,
             overlay_opaque: false,
             overlay_lower_ino: None,
+            xattrs: BTreeMap::new(),
         }
     }
 
@@ -260,6 +265,7 @@ impl InodeMeta {
             overlay_whiteout: false,
             overlay_opaque: false,
             overlay_lower_ino: None,
+            xattrs: BTreeMap::new(),
         }
     }
 
@@ -285,7 +291,27 @@ impl InodeMeta {
             overlay_whiteout: true,
             overlay_opaque: false,
             overlay_lower_ino: None,
+            xattrs: BTreeMap::new(),
         }
+    }
+
+    /// Total non-hole allocated byte span across inline data, upper extents, and lower extents (`FS-012`).
+    pub fn allocated_bytes(&self) -> u64 {
+        if self.kind != NodeKind::File {
+            return self.size;
+        }
+        let inline_len = self.inline_data.as_ref().map(|v| v.len() as u64).unwrap_or(0);
+        let upper_len: u64 = self.extents.iter().map(|e| e.len).sum();
+        let lower_len: u64 = self.lower_extents.iter().map(|e| e.len).sum();
+        if inline_len == 0 && upper_len == 0 && lower_len == 0 {
+            0
+        } else {
+            inline_len.saturating_add(upper_len).saturating_add(lower_len)
+        }
+    }
+
+    pub fn blocks(&self) -> u64 {
+        self.allocated_bytes().div_ceil(512)
     }
 }
 
@@ -305,6 +331,8 @@ pub struct FileStat {
     pub mtime_ns: u64,
     pub ctime_ns: u64,
     pub symlink_target: Option<String>,
+    #[serde(default)]
+    pub blocks: u64,
 }
 
 impl From<&InodeMeta> for FileStat {
@@ -324,6 +352,7 @@ impl From<&InodeMeta> for FileStat {
             mtime_ns: m.mtime_ns,
             ctime_ns: m.ctime_ns,
             symlink_target: m.symlink_target.clone(),
+            blocks: m.blocks(),
         }
     }
 }
@@ -433,5 +462,184 @@ impl PoolCapacityStats {
         self.total_capacity_bytes
             .saturating_sub(reserved)
             .saturating_sub(self.used_bytes)
+    }
+}
+
+/// Maximum hardlink count per inode (`FS-009`, `INV-007`).
+pub const MAX_NLINK: u32 = 65_000;
+
+/// Honest host containment guarantee level reported by `FilesystemProvider` (`INV-025`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ContainmentLevel {
+    #[default]
+    None,
+    /// Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` + `dirfd`-anchored `*at` syscalls.
+    KernelAtomicOpenat2,
+    /// Windows/macOS controlled root-handle verification (not immune to kernel-level race windows).
+    BestEffortHandleVerified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ContainmentPolicy {
+    #[default]
+    BestEffort,
+    StrictKernelContainment,
+}
+
+/// Configurable bounds for extended attributes (`FS-013`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XattrLimits {
+    pub max_key_len: usize,
+    pub max_value_len: usize,
+    pub max_attrs_per_inode: usize,
+}
+
+impl Default for XattrLimits {
+    fn default() -> Self {
+        Self {
+            max_key_len: 255,
+            max_value_len: 64 * 1024,
+            max_attrs_per_inode: 64,
+        }
+    }
+}
+
+impl XattrLimits {
+    pub fn validate_name(&self, name: &str) -> crate::error::FsResult<()> {
+        if name.is_empty() || name.contains('\0') {
+            return Err(crate::error::FsError::InvalidArgument(
+                "xattr name must be non-empty and contain no NUL".into(),
+            ));
+        }
+        if name.len() > self.max_key_len {
+            return Err(crate::error::FsError::InvalidArgument(format!(
+                "xattr key length {} exceeds limit {}",
+                name.len(),
+                self.max_key_len
+            )));
+        }
+        // Stage 4 supports user.* and system.posix_acl_* (storage/passthrough, without ACL evaluation).
+        let allowed = name.starts_with("user.")
+            || name == "system.posix_acl_access"
+            || name == "system.posix_acl_default";
+        if !allowed {
+            return Err(crate::error::FsError::InvalidArgument(format!(
+                "unsupported xattr namespace for {:?}",
+                name
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn apply_set(
+        &self,
+        map: &mut BTreeMap<String, Vec<u8>>,
+        name: &str,
+        value: &[u8],
+        flags: XattrSetFlags,
+    ) -> crate::error::FsResult<()> {
+        self.validate_name(name)?;
+        if value.len() > self.max_value_len {
+            return Err(crate::error::FsError::InvalidArgument(format!(
+                "xattr value length {} exceeds limit {}",
+                value.len(),
+                self.max_value_len
+            )));
+        }
+        let exists = map.contains_key(name);
+        match flags {
+            XattrSetFlags::Create if exists => return Err(crate::error::FsError::AlreadyExists),
+            XattrSetFlags::Replace if !exists => return Err(crate::error::FsError::NotFound),
+            _ => {}
+        }
+        if !exists && map.len() >= self.max_attrs_per_inode {
+            return Err(crate::error::FsError::QuotaExceeded(format!(
+                "xattr count limit {} reached for inode",
+                self.max_attrs_per_inode
+            )));
+        }
+        map.insert(name.to_string(), value.to_vec());
+        Ok(())
+    }
+
+    pub fn apply_remove(
+        &self,
+        map: &mut BTreeMap<String, Vec<u8>>,
+        name: &str,
+    ) -> crate::error::FsResult<()> {
+        self.validate_name(name)?;
+        if map.remove(name).is_none() {
+            return Err(crate::error::FsError::NotFound);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum XattrSetFlags {
+    #[default]
+    Default,
+    Create,
+    Replace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FallocateMode {
+    Allocate,
+    KeepSize,
+    PunchHole,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SeekWhence {
+    Data,
+    Hole,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AdvisoryLockKind {
+    Shared,
+    Exclusive,
+    Unlock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PosixLockRange {
+    pub kind: AdvisoryLockKind,
+    pub start: u64,
+    /// `None` represents lock to EOF (`u64::MAX`).
+    pub len: Option<u64>,
+    pub owner_id: u64,
+    pub pid: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThrottleMode {
+    #[default]
+    Reject,
+    BoundedThrottle { deadline_ms: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ThrottleConfig {
+    pub read_iops: Option<u64>,
+    pub write_iops: Option<u64>,
+    pub total_iops: Option<u64>,
+    pub read_bps: Option<u64>,
+    pub write_bps: Option<u64>,
+    pub total_bps: Option<u64>,
+    pub burst_ops: Option<u64>,
+    pub burst_bytes: Option<u64>,
+    pub mode: ThrottleMode,
+}
+
+impl ThrottleConfig {
+    pub fn is_unbounded(&self) -> bool {
+        self.read_iops.is_none()
+            && self.write_iops.is_none()
+            && self.total_iops.is_none()
+            && self.read_bps.is_none()
+            && self.write_bps.is_none()
+            && self.total_bps.is_none()
     }
 }

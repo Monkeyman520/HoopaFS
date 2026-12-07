@@ -16,9 +16,10 @@ use crate::provider::{FilesystemProvider, SetAttr};
 use crate::traits::{CommitOutcome, MetaOp, MutationPlan, ReadCheck, SharedMetadataStore};
 use crate::transaction::TxgCoordinator;
 use crate::types::{
-    BranchEpoch, BranchId, ContentRevision, Dentry, DurabilityMode, FileStat, Generation,
-    HandleId, InodeId, InodeMeta, LowerExtentRef, NodeKind, OVERLAY_LOWER_INO_BASE, OpenFlags,
-    ROOT_INODE_ID, ReaddirCookie, ReaddirPage, ReserveClass, SessionId, WorkspaceId,
+    AdvisoryLockKind, BranchEpoch, BranchId, ContentRevision, Dentry, DurabilityMode, FallocateMode,
+    FileStat, Generation, HandleId, InodeId, InodeMeta, LowerExtentRef, MAX_NLINK, NodeKind,
+    OVERLAY_LOWER_INO_BASE, OpenFlags, PosixLockRange, ROOT_INODE_ID, ReaddirCookie, ReaddirPage,
+    ReserveClass, SeekWhence, SessionId, WorkspaceId, XattrLimits, XattrSetFlags,
 };
 
 const MAX_SYMLINK_DEPTH: usize = 40;
@@ -153,6 +154,17 @@ impl OverlayProvider {
             overlay_whiteout: false,
             overlay_opaque: false,
             overlay_lower_ino: Some(lower_ino),
+            xattrs: {
+                let mut map = std::collections::BTreeMap::new();
+                if let Ok(keys) = self.lower.listxattr(lower_ino) {
+                    for k in keys {
+                        if let Ok(v) = self.lower.getxattr(lower_ino, &k) {
+                            map.insert(k, v);
+                        }
+                    }
+                }
+                map
+            },
         };
         if lm.kind == NodeKind::File && lm.size > 0 {
             m.lower_extents.push(LowerExtentRef {
@@ -718,12 +730,17 @@ impl FilesystemProvider for OverlayProvider {
 
     fn link(
         &self,
-        _ws: &Workspace,
-        _sess: &Session,
-        _existing_path: &str,
-        _new_path: &str,
+        ws: &Workspace,
+        sess: &Session,
+        existing_path: &str,
+        new_path: &str,
     ) -> FsResult<()> {
-        Err(FsError::NotSupported)
+        self.authorize(ws, sess, RequiredCap::Create)?;
+        self.authorize(ws, sess, RequiredCap::Write)?;
+        let ino = self.resolve_overlay_inode(ws, existing_path, false)?;
+        let (new_parent, new_name) = self.resolve_overlay_parent(ws, new_path)?;
+        self.link_in_dir(ws, sess, ino, new_parent, &new_name)?;
+        Ok(())
     }
 
     fn unlink(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<()> {
@@ -1462,23 +1479,64 @@ impl FilesystemProvider for OverlayProvider {
         self.authorize(ws, sess, RequiredCap::Delete)?;
         let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
         let target = self.lookup_child_raw(ws.branch_id, parent, name)?;
-        let (meta, is_upper) = self.get_merged_inode(ws.branch_id, target)?;
+        let (mut meta, is_upper) = self.get_merged_inode(ws.branch_id, target)?;
         if meta.kind == NodeKind::Dir {
             return Err(FsError::IsADirectory);
         }
-        let _ = self.ensure_upper_inode(ws, parent, meta.ctime_ns)?;
+        let now_ns = crate::pool::now_unix_ns().max(meta.ctime_ns);
+        let _ = self.ensure_upper_inode(ws, parent, now_ns)?;
 
         let epoch = self.current_epoch(ws)?;
         let need_whiteout = self.lower_has_child(ws.branch_id, parent, name)?;
+
+        if meta.nlink > 1 {
+            let expected_gen = meta.gen;
+            meta.nlink -= 1;
+            meta.ctime_ns = now_ns;
+            meta.attr_rev += 1;
+
+            let mut checks = vec![
+                ReadCheck::BranchEpochMatches(ws.branch_id, epoch),
+                ReadCheck::InodeExists(target, Some(expected_gen)),
+            ];
+            if is_upper {
+                checks.push(ReadCheck::DentryExists(parent, name.to_string(), target));
+            }
+            let mut ops = vec![MetaOp::PutInode(meta)];
+            if need_whiteout {
+                let wh_id = InodeId(self.meta.allocate_ids(1)?);
+                ops.push(MetaOp::PutInode(InodeMeta::new_whiteout(wh_id, now_ns)));
+                ops.push(MetaOp::PutDentry {
+                    parent,
+                    name: name.to_string(),
+                    target: wh_id,
+                });
+            } else {
+                ops.push(MetaOp::DeleteDentry {
+                    parent,
+                    name: name.to_string(),
+                });
+            }
+            let digest = MutationPlan::compute_digest(ws.branch_id, epoch, &checks, &ops);
+            self.commit_plan(MutationPlan {
+                op_id: self.txg.next_op_id(),
+                payload_digest: digest,
+                branch_id: ws.branch_id,
+                expected_epoch: epoch,
+                durability: self.txg.default_durability(),
+                checks,
+                ops,
+            })?;
+            return Ok(());
+        }
+
         let keep_open = self.handles.has_open_handles(ws.branch_id, target);
         if keep_open {
-            if is_upper {
-                self.handles.mark_open_unlinked(ws.branch_id, target);
-            } else {
+            if !is_upper {
                 // Materialize upper inode before detaching dentry so open handle keeps valid backing
-                let _ = self.ensure_upper_inode(ws, target, meta.ctime_ns)?;
-                self.handles.mark_open_unlinked(ws.branch_id, target);
+                meta = self.ensure_upper_inode(ws, target, now_ns)?;
             }
+            self.handles.mark_open_unlinked(ws.branch_id, target);
         }
 
         let mut checks = vec![ReadCheck::BranchEpochMatches(ws.branch_id, epoch)];
@@ -1488,7 +1546,7 @@ impl FilesystemProvider for OverlayProvider {
         let mut ops = Vec::new();
         if need_whiteout {
             let wh_id = InodeId(self.meta.allocate_ids(1)?);
-            ops.push(MetaOp::PutInode(InodeMeta::new_whiteout(wh_id, meta.ctime_ns)));
+            ops.push(MetaOp::PutInode(InodeMeta::new_whiteout(wh_id, now_ns)));
             ops.push(MetaOp::PutDentry {
                 parent,
                 name: name.to_string(),
@@ -1500,7 +1558,15 @@ impl FilesystemProvider for OverlayProvider {
                 name: name.to_string(),
             });
         }
-        if is_upper && !keep_open {
+        let eff = self.effective_size(ws.branch_id, &meta);
+        if keep_open {
+            let expected_gen = meta.gen;
+            meta.nlink = 0;
+            meta.ctime_ns = now_ns;
+            meta.attr_rev += 1;
+            checks.push(ReadCheck::InodeExists(target, Some(expected_gen)));
+            ops.push(MetaOp::PutInode(meta));
+        } else if is_upper {
             let _ = self.dirty.take_inode(ws.branch_id, target);
             ops.push(MetaOp::DeleteInode(target));
             for ext in &meta.extents {
@@ -1518,10 +1584,11 @@ impl FilesystemProvider for OverlayProvider {
             checks,
             ops,
         })?;
-        let eff = self.effective_size(ws.branch_id, &meta);
-        let _ = self
-            .quota
-            .check_and_adjust_logical(ws.id, -(eff as i64), -1);
+        if !keep_open {
+            let _ = self
+                .quota
+                .check_and_adjust_logical(ws.id, -(eff as i64), -1);
+        }
         Ok(())
     }
 
@@ -1672,25 +1739,54 @@ impl FilesystemProvider for OverlayProvider {
             {
                 return Err(FsError::NotEmpty);
             }
+            let now_ns = crate::pool::now_unix_ns().max(dst_meta.ctime_ns);
             if dst_upper {
                 checks.push(ReadCheck::DentryExists(
                     dst_parent,
                     dst_name.to_string(),
                     dst_ino,
                 ));
-                let keep_open = self.handles.has_open_handles(ws.branch_id, dst_ino);
-                if keep_open {
-                    self.handles.mark_open_unlinked(ws.branch_id, dst_ino);
+                if dst_meta.kind != NodeKind::Dir && dst_meta.nlink > 1 {
+                    let mut updated_dst = dst_meta.clone();
+                    updated_dst.nlink -= 1;
+                    updated_dst.ctime_ns = now_ns;
+                    updated_dst.attr_rev += 1;
+                    checks.push(ReadCheck::InodeExists(dst_ino, Some(dst_meta.gen)));
+                    ops.push(MetaOp::PutInode(updated_dst));
                 } else {
-                    let _ = self.dirty.take_inode(ws.branch_id, dst_ino);
-                    ops.push(MetaOp::DeleteInode(dst_ino));
-                    for ext in &dst_meta.extents {
-                        ops.push(MetaOp::MarkBlobRetired(ext.blob_id));
+                    let keep_open = self.handles.has_open_handles(ws.branch_id, dst_ino);
+                    if keep_open {
+                        self.handles.mark_open_unlinked(ws.branch_id, dst_ino);
+                        let mut updated_dst = dst_meta.clone();
+                        updated_dst.nlink = 0;
+                        updated_dst.ctime_ns = now_ns;
+                        updated_dst.attr_rev += 1;
+                        checks.push(ReadCheck::InodeExists(dst_ino, Some(dst_meta.gen)));
+                        ops.push(MetaOp::PutInode(updated_dst));
+                    } else {
+                        let _ = self.dirty.take_inode(ws.branch_id, dst_ino);
+                        ops.push(MetaOp::DeleteInode(dst_ino));
+                        for ext in &dst_meta.extents {
+                            ops.push(MetaOp::MarkBlobRetired(ext.blob_id));
+                        }
+                        freed_bytes = self.effective_size(ws.branch_id, &dst_meta);
+                        freed_inodes = 1;
                     }
                 }
+            } else if dst_meta.kind != NodeKind::Dir
+                && self.handles.has_open_handles(ws.branch_id, dst_ino)
+            {
+                let mut copied_dst = self.ensure_upper_inode(ws, dst_ino, now_ns)?;
+                copied_dst.nlink = 0;
+                copied_dst.ctime_ns = now_ns;
+                copied_dst.attr_rev += 1;
+                checks.push(ReadCheck::InodeExists(dst_ino, Some(copied_dst.gen)));
+                ops.push(MetaOp::PutInode(copied_dst));
+                self.handles.mark_open_unlinked(ws.branch_id, dst_ino);
+            } else {
+                freed_bytes = self.effective_size(ws.branch_id, &dst_meta);
+                freed_inodes = 1;
             }
-            freed_bytes = self.effective_size(ws.branch_id, &dst_meta);
-            freed_inodes = 1;
         } else if let Some(wh_ino) = self
             .meta
             .lookup_dentry(ws.branch_id, dst_parent, dst_name)?
@@ -1879,5 +1975,427 @@ impl FilesystemProvider for OverlayProvider {
             self.txg.fsync_barrier(ws.branch_id)?;
         }
         Ok(())
+    }
+
+    fn link_in_dir(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        ino: InodeId,
+        new_parent: InodeId,
+        new_name: &str,
+    ) -> FsResult<FileStat> {
+        self.authorize(ws, sess, RequiredCap::Create)?;
+        self.authorize(ws, sess, RequiredCap::Write)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
+        self.fast_path.throttle().check_sync(ws.id, true, 0)?;
+
+        let (parent_merged, _) = self.get_merged_inode(ws.branch_id, new_parent)?;
+        if parent_merged.kind != NodeKind::Dir {
+            return Err(FsError::NotADirectory);
+        }
+        if self
+            .lookup_child_raw(ws.branch_id, new_parent, new_name)
+            .is_ok()
+        {
+            return Err(FsError::AlreadyExists);
+        }
+        self.validate_merged_name(ws, new_parent, new_name)?;
+
+        let (src_merged, _) = self.get_merged_inode(ws.branch_id, ino)?;
+        if src_merged.kind == NodeKind::Dir {
+            return Err(FsError::PermissionDenied("cannot hardlink directory".into()));
+        }
+        if src_merged.nlink == 0 {
+            return Err(FsError::NotFound);
+        }
+        if src_merged.nlink >= MAX_NLINK {
+            return Err(FsError::TooManyLinks);
+        }
+
+        let now_ns = crate::pool::now_unix_ns().max(src_merged.ctime_ns);
+        let _ = self.ensure_upper_inode(ws, new_parent, now_ns)?;
+        // Metadata Copy-up preserves `Stable Overlay Inode` (`OVERLAY_LOWER_INO_BASE | lower_ino`)
+        let mut meta = self.ensure_upper_inode(ws, ino, now_ns)?;
+        if meta.kind == NodeKind::Dir {
+            return Err(FsError::PermissionDenied("cannot hardlink directory".into()));
+        }
+        if meta.nlink == 0 {
+            return Err(FsError::NotFound);
+        }
+        if meta.nlink >= MAX_NLINK {
+            return Err(FsError::TooManyLinks);
+        }
+
+        let epoch = self.current_epoch(ws)?;
+        let expected_gen = meta.gen;
+        meta.nlink = meta.nlink.saturating_add(1);
+        meta.ctime_ns = now_ns.max(meta.ctime_ns);
+        meta.attr_rev += 1;
+
+        let existing_upper = self.meta.lookup_dentry(ws.branch_id, new_parent, new_name)?;
+        let mut checks = vec![
+            ReadCheck::BranchEpochMatches(ws.branch_id, epoch),
+            ReadCheck::InodeExists(ino, Some(expected_gen)),
+        ];
+        let mut ops = Vec::new();
+        if let Some(old_wh) = existing_upper {
+            checks.push(ReadCheck::DentryExists(
+                new_parent,
+                new_name.to_string(),
+                old_wh,
+            ));
+            ops.push(MetaOp::DeleteInode(old_wh));
+        } else {
+            checks.push(ReadCheck::DentryAbsent(new_parent, new_name.to_string()));
+        }
+        ops.push(MetaOp::PutInode(meta.clone()));
+        ops.push(MetaOp::PutDentry {
+            parent: new_parent,
+            name: new_name.to_string(),
+            target: ino,
+        });
+
+        let digest = MutationPlan::compute_digest(ws.branch_id, epoch, &checks, &ops);
+        self.commit_plan(MutationPlan {
+            op_id: self.txg.next_op_id(),
+            payload_digest: digest,
+            branch_id: ws.branch_id,
+            expected_epoch: epoch,
+            durability: self.txg.default_durability(),
+            checks,
+            ops,
+        })?;
+
+        let mut st = FileStat::from(&meta);
+        st.size = self.effective_size(ws.branch_id, &meta);
+        Ok(st)
+    }
+    fn punch_hole(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        path: &str,
+        offset: u64,
+        len: u64,
+        now_ns: u64,
+    ) -> FsResult<()> {
+        self.authorize(ws, sess, RequiredCap::Write)?;
+        let ino = self.resolve_overlay_inode(ws, path, true)?;
+        self.fallocate_inode(ws, sess, ino, FallocateMode::PunchHole, offset, len, now_ns)
+    }
+
+    fn fallocate_inode(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        ino: InodeId,
+        mode: FallocateMode,
+        offset: u64,
+        len: u64,
+        now_ns: u64,
+    ) -> FsResult<()> {
+        self.authorize(ws, sess, RequiredCap::Write)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
+        self.fast_path.throttle().check_sync(ws.id, true, 0)?;
+
+        let epoch = self.current_epoch(ws)?;
+        self.fast_path
+            .flush_inode(ws.branch_id, epoch, ws.id, ino, false, now_ns)?;
+        let mut meta = self.ensure_upper_inode(ws, ino, now_ns)?;
+        if meta.kind != NodeKind::File {
+            return Err(FsError::IsADirectory);
+        }
+
+        match mode {
+            FallocateMode::PunchHole => {
+                let (next_meta, retired_blobs, reclaimed_exclusive) =
+                    self.layout.punch_hole_inode(&meta, offset, len, now_ns)?;
+                if next_meta == meta && retired_blobs.is_empty() {
+                    return Ok(());
+                }
+                let checks = vec![
+                    ReadCheck::BranchEpochMatches(ws.branch_id, epoch),
+                    ReadCheck::InodeExists(ino, Some(meta.gen)),
+                ];
+                let mut ops = vec![MetaOp::PutInode(next_meta)];
+                for bid in retired_blobs {
+                    ops.push(MetaOp::MarkBlobRetired(bid));
+                }
+                let digest = MutationPlan::compute_digest(ws.branch_id, epoch, &checks, &ops);
+                self.commit_plan(MutationPlan {
+                    op_id: self.txg.next_op_id(),
+                    payload_digest: digest,
+                    branch_id: ws.branch_id,
+                    expected_epoch: epoch,
+                    durability: self.txg.default_durability(),
+                    checks,
+                    ops,
+                })?;
+                if reclaimed_exclusive > 0 {
+                    self.quota
+                        .release_exclusive_physical(ws.id, reclaimed_exclusive);
+                }
+                Ok(())
+            }
+            FallocateMode::Allocate | FallocateMode::KeepSize => {
+                let keep_size = mode == FallocateMode::KeepSize;
+                let next_meta =
+                    self.layout
+                        .allocate_range_inode(&meta, keep_size, offset, len, now_ns);
+                let size_delta = next_meta.size.saturating_sub(meta.size) as i64;
+                if size_delta > 0 {
+                    self.quota
+                        .check_and_adjust_logical(ws.id, size_delta, 0)?;
+                }
+                meta = next_meta;
+                let checks = vec![
+                    ReadCheck::BranchEpochMatches(ws.branch_id, epoch),
+                    ReadCheck::InodeExists(ino, Some(meta.gen)),
+                ];
+                let ops = vec![MetaOp::PutInode(meta)];
+                let digest = MutationPlan::compute_digest(ws.branch_id, epoch, &checks, &ops);
+                let res = self.commit_plan(MutationPlan {
+                    op_id: self.txg.next_op_id(),
+                    payload_digest: digest,
+                    branch_id: ws.branch_id,
+                    expected_epoch: epoch,
+                    durability: self.txg.default_durability(),
+                    checks,
+                    ops,
+                });
+                if res.is_err() && size_delta > 0 {
+                    let _ = self
+                        .quota
+                        .check_and_adjust_logical(ws.id, -size_delta, 0);
+                }
+                res
+            }
+        }
+    }
+
+    fn lseek_hole(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        ino: InodeId,
+        offset: u64,
+        whence: SeekWhence,
+    ) -> FsResult<u64> {
+        self.authorize(ws, sess, RequiredCap::Read)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
+        self.fast_path.throttle().check_sync(ws.id, false, 0)?;
+        let (meta, _) = self.get_merged_inode(ws.branch_id, ino)?;
+        if meta.kind != NodeKind::File {
+            return Err(FsError::IsADirectory);
+        }
+        let dirty = self.dirty.get_state(ws.branch_id, ino);
+        self.layout.lseek_hole(
+            &meta,
+            Some(self.lower.as_ref()),
+            dirty.as_ref(),
+            offset,
+            whence,
+        )
+    }
+
+    fn getxattr(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        path: &str,
+        name: &str,
+    ) -> FsResult<Vec<u8>> {
+        self.authorize(ws, sess, RequiredCap::Read)?;
+        let ino = self.resolve_overlay_inode(ws, path, true)?;
+        self.getxattr_inode(ws, sess, ino, name)
+    }
+
+    fn setxattr(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        path: &str,
+        name: &str,
+        value: &[u8],
+        flags: XattrSetFlags,
+        now_ns: u64,
+    ) -> FsResult<()> {
+        self.authorize(ws, sess, RequiredCap::Write)?;
+        let ino = self.resolve_overlay_inode(ws, path, true)?;
+        self.setxattr_inode(ws, sess, ino, name, value, flags, now_ns)
+    }
+
+    fn listxattr(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<Vec<String>> {
+        self.authorize(ws, sess, RequiredCap::Read)?;
+        let ino = self.resolve_overlay_inode(ws, path, true)?;
+        self.listxattr_inode(ws, sess, ino)
+    }
+
+    fn removexattr(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        path: &str,
+        name: &str,
+        now_ns: u64,
+    ) -> FsResult<()> {
+        self.authorize(ws, sess, RequiredCap::Write)?;
+        let ino = self.resolve_overlay_inode(ws, path, true)?;
+        self.removexattr_inode(ws, sess, ino, name, now_ns)
+    }
+
+    fn getxattr_inode(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        ino: InodeId,
+        name: &str,
+    ) -> FsResult<Vec<u8>> {
+        self.authorize(ws, sess, RequiredCap::Read)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
+        XattrLimits::default().validate_name(name)?;
+        let (meta, _) = self.get_merged_inode(ws.branch_id, ino)?;
+        meta.xattrs.get(name).cloned().ok_or(FsError::NotFound)
+    }
+
+    fn setxattr_inode(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        ino: InodeId,
+        name: &str,
+        value: &[u8],
+        flags: XattrSetFlags,
+        now_ns: u64,
+    ) -> FsResult<()> {
+        self.authorize(ws, sess, RequiredCap::Write)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
+        self.fast_path.throttle().check_sync(ws.id, true, 0)?;
+        let epoch = self.current_epoch(ws)?;
+        let mut meta = self.ensure_upper_inode(ws, ino, now_ns)?;
+        let expected_gen = meta.gen;
+        XattrLimits::default().apply_set(&mut meta.xattrs, name, value, flags)?;
+        meta.ctime_ns = meta.ctime_ns.max(now_ns);
+        meta.attr_rev += 1;
+        let checks = vec![
+            ReadCheck::BranchEpochMatches(ws.branch_id, epoch),
+            ReadCheck::InodeExists(ino, Some(expected_gen)),
+        ];
+        let ops = vec![MetaOp::PutInode(meta)];
+        let digest = MutationPlan::compute_digest(ws.branch_id, epoch, &checks, &ops);
+        self.commit_plan(MutationPlan {
+            op_id: self.txg.next_op_id(),
+            payload_digest: digest,
+            branch_id: ws.branch_id,
+            expected_epoch: epoch,
+            durability: self.txg.default_durability(),
+            checks,
+            ops,
+        })
+    }
+
+    fn listxattr_inode(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        ino: InodeId,
+    ) -> FsResult<Vec<String>> {
+        self.authorize(ws, sess, RequiredCap::Read)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
+        let (meta, _) = self.get_merged_inode(ws.branch_id, ino)?;
+        Ok(meta.xattrs.keys().cloned().collect())
+    }
+
+    fn removexattr_inode(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        ino: InodeId,
+        name: &str,
+        now_ns: u64,
+    ) -> FsResult<()> {
+        self.authorize(ws, sess, RequiredCap::Write)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
+        self.fast_path.throttle().check_sync(ws.id, true, 0)?;
+        let epoch = self.current_epoch(ws)?;
+        let mut meta = self.ensure_upper_inode(ws, ino, now_ns)?;
+        let expected_gen = meta.gen;
+        XattrLimits::default().apply_remove(&mut meta.xattrs, name)?;
+        meta.ctime_ns = meta.ctime_ns.max(now_ns);
+        meta.attr_rev += 1;
+        let checks = vec![
+            ReadCheck::BranchEpochMatches(ws.branch_id, epoch),
+            ReadCheck::InodeExists(ino, Some(expected_gen)),
+        ];
+        let ops = vec![MetaOp::PutInode(meta)];
+        let digest = MutationPlan::compute_digest(ws.branch_id, epoch, &checks, &ops);
+        self.commit_plan(MutationPlan {
+            op_id: self.txg.next_op_id(),
+            payload_digest: digest,
+            branch_id: ws.branch_id,
+            expected_epoch: epoch,
+            durability: self.txg.default_durability(),
+            checks,
+            ops,
+        })
+    }
+
+    fn flock(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        handle_id: HandleId,
+        kind: AdvisoryLockKind,
+        nonblocking: bool,
+    ) -> FsResult<()> {
+        let req = match kind {
+            AdvisoryLockKind::Exclusive => RequiredCap::Write,
+            AdvisoryLockKind::Shared | AdvisoryLockKind::Unlock => RequiredCap::Read,
+        };
+        self.authorize(ws, sess, req)?;
+        let h = self.handles.get_for_session(handle_id, ws.id, sess.id)?;
+        if self.current_epoch(ws)? != h.branch_epoch {
+            return Err(FsError::StaleEpoch);
+        }
+        self.handles
+            .locks()
+            .flock(h.branch_id, h.inode_id, h.id, kind, nonblocking)
+    }
+
+    fn getlk(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        handle_id: HandleId,
+        req: PosixLockRange,
+    ) -> FsResult<Option<PosixLockRange>> {
+        self.authorize(ws, sess, RequiredCap::Read)?;
+        let h = self.handles.get_for_session(handle_id, ws.id, sess.id)?;
+        if self.current_epoch(ws)? != h.branch_epoch {
+            return Err(FsError::StaleEpoch);
+        }
+        self.handles.locks().getlk(h.branch_id, h.inode_id, req)
+    }
+
+    fn setlk(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        handle_id: HandleId,
+        req: PosixLockRange,
+    ) -> FsResult<()> {
+        let cap = match req.kind {
+            AdvisoryLockKind::Exclusive => RequiredCap::Write,
+            AdvisoryLockKind::Shared | AdvisoryLockKind::Unlock => RequiredCap::Read,
+        };
+        self.authorize(ws, sess, cap)?;
+        let h = self.handles.get_for_session(handle_id, ws.id, sess.id)?;
+        if self.current_epoch(ws)? != h.branch_epoch {
+            return Err(FsError::StaleEpoch);
+        }
+        self.handles
+            .locks()
+            .setlk(h.branch_id, h.inode_id, h.id, req)
     }
 }

@@ -53,6 +53,12 @@ pub enum FsError {
     Io(String),
     #[error("operation cancelled")]
     Cancelled,
+    #[error("rate limit exceeded (EAGAIN): {0}")]
+    RateLimited(String),
+    #[error("operation would block (EWOULDBLOCK): {0}")]
+    WouldBlock(String),
+    #[error("too many hard links (EMLINK)")]
+    TooManyLinks,
 }
 
 pub type FsResult<T> = Result<T, FsError>;

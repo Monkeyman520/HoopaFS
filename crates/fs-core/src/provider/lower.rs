@@ -5,7 +5,9 @@ use std::sync::Arc;
 use crate::error::{FsError, FsResult};
 use crate::layout::FileLayoutEngine;
 use crate::traits::SharedMetadataStore;
-use crate::types::{CommitId, Dentry, InodeId, NodeKind, ROOT_INODE_ID, ReaddirCookie, VolumeId};
+use crate::types::{
+    CommitId, Dentry, InodeId, NodeKind, ROOT_INODE_ID, ReaddirCookie, SeekWhence, VolumeId,
+};
 
 /// Immutable provenance of a `FrozenLower` (`ADR-0002`, `ADR-0013`, Baseline v0.3 ADR-054).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +49,28 @@ pub trait FrozenLower: Send + Sync {
     fn lookup(&self, parent_ino: InodeId, name: &str) -> FsResult<Option<InodeId>>;
     fn readdir(&self, parent_ino: InodeId) -> FsResult<Vec<Dentry>>;
     fn read_range(&self, lower_ino: InodeId, offset: u64, len: usize) -> FsResult<Bytes>;
+
+    fn getxattr(&self, _lower_ino: InodeId, _name: &str) -> FsResult<Vec<u8>> {
+        Err(FsError::NotFound)
+    }
+
+    fn listxattr(&self, _lower_ino: InodeId) -> FsResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    fn lseek_hole(&self, lower_ino: InodeId, offset: u64, whence: SeekWhence) -> FsResult<u64> {
+        let meta = self.stat(lower_ino)?;
+        if meta.kind != NodeKind::File {
+            return Err(FsError::IsADirectory);
+        }
+        if offset >= meta.size {
+            return Err(FsError::InvalidArgument("ENXIO: offset past EOF".into()));
+        }
+        match whence {
+            SeekWhence::Data => Ok(offset),
+            SeekWhence::Hole => Ok(meta.size),
+        }
+    }
 }
 
 /// In-pool `FrozenLower` backed by an immutable `Snapshot` / `Commit` (`ADR-0013`).
@@ -139,5 +163,32 @@ impl FrozenLower for SnapshotLower {
             return Err(FsError::IsADirectory);
         }
         self.layout.read_committed_range(&inode, offset, len)
+    }
+
+    fn getxattr(&self, lower_ino: InodeId, name: &str) -> FsResult<Vec<u8>> {
+        let inode = self
+            .meta
+            .get_inode_at_commit(self.commit_id, lower_ino)?
+            .ok_or(FsError::NotFound)?;
+        inode.xattrs.get(name).cloned().ok_or(FsError::NotFound)
+    }
+
+    fn listxattr(&self, lower_ino: InodeId) -> FsResult<Vec<String>> {
+        let inode = self
+            .meta
+            .get_inode_at_commit(self.commit_id, lower_ino)?
+            .ok_or(FsError::NotFound)?;
+        Ok(inode.xattrs.keys().cloned().collect())
+    }
+
+    fn lseek_hole(&self, lower_ino: InodeId, offset: u64, whence: SeekWhence) -> FsResult<u64> {
+        let inode = self
+            .meta
+            .get_inode_at_commit(self.commit_id, lower_ino)?
+            .ok_or(FsError::NotFound)?;
+        if inode.kind != NodeKind::File {
+            return Err(FsError::IsADirectory);
+        }
+        self.layout.lseek_hole(&inode, None, None, offset, whence)
     }
 }

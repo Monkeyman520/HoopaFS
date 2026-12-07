@@ -12,7 +12,7 @@ use crate::transaction::TxgCoordinator;
 use crate::types::{
     BlobId, ContentRevision, DEFAULT_CHUNK_SIZE, ExtentEntry, INLINE_THRESHOLD_DEFAULT,
     INLINE_THRESHOLD_MAX, InodeMeta, LowerExtentRef, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, ReserveClass,
-    WorkspaceId,
+    SeekWhence, WorkspaceId,
 };
 
 const MAX_OVERLAY_EXTENTS: usize = 256;
@@ -591,6 +591,232 @@ impl FileLayoutEngine {
         next.lower_extents.clear();
         Ok((next, staged, retired))
     }
+
+    /// Punches a zero-filled sparse hole over `[offset, offset + len)` without shrinking `inode.size` (`FS-012`).
+    /// Clips/splits overlapping upper `extents` and `lower_extents`, zeros matching `inline_data` bytes
+    /// (clearing `inline_data` to `None` when entirely zeroed), and returns retired `BlobId`s plus
+    /// reclaimed exclusive physical bytes.
+    pub fn punch_hole_inode(
+        &self,
+        inode: &InodeMeta,
+        offset: u64,
+        len: u64,
+        now_ns: u64,
+    ) -> FsResult<(InodeMeta, Vec<BlobId>, u64)> {
+        if len == 0 || offset >= inode.size {
+            return Ok((inode.clone(), Vec::new(), 0));
+        }
+        let hole_end = offset.saturating_add(len).min(inode.size);
+        let mut next = inode.clone();
+
+        if let Some(ref mut data) = next.inline_data {
+            let start = (offset as usize).min(data.len());
+            let end = (hole_end as usize).min(data.len());
+            if start < end {
+                data[start..end].fill(0);
+            }
+            if data.iter().all(|&b| b == 0) {
+                next.inline_data = None;
+            }
+        }
+
+        let hole_cuts = [(offset, hole_end)];
+
+        let mut next_extents = Vec::with_capacity(inode.extents.len());
+        let mut surviving_blobs = BTreeSet::new();
+        for ext in &inode.extents {
+            for (sub_s, sub_len) in subtract_intervals(ext.logical_offset, ext.len, &hole_cuts) {
+                surviving_blobs.insert(ext.blob_id);
+                next_extents.push(ExtentEntry {
+                    logical_offset: sub_s,
+                    blob_id: ext.blob_id,
+                    blob_offset: ext.blob_offset + (sub_s - ext.logical_offset),
+                    len: sub_len,
+                });
+            }
+        }
+
+        let mut next_lower = Vec::with_capacity(inode.lower_extents.len());
+        for lext in &inode.lower_extents {
+            for (sub_s, sub_len) in subtract_intervals(lext.logical_offset, lext.len, &hole_cuts) {
+                next_lower.push(LowerExtentRef {
+                    logical_offset: sub_s,
+                    lower_inode: lext.lower_inode,
+                    lower_offset: lext.lower_offset + (sub_s - lext.logical_offset),
+                    len: sub_len,
+                });
+            }
+        }
+
+        let mut retired_blobs = Vec::new();
+        let mut seen_retired = BTreeSet::new();
+        let mut reclaimed_exclusive_bytes = 0u64;
+        for old in &inode.extents {
+            if !surviving_blobs.contains(&old.blob_id) && seen_retired.insert(old.blob_id) {
+                retired_blobs.push(old.blob_id);
+                if let Some(obj) = self.meta.get_object(old.blob_id)? {
+                    reclaimed_exclusive_bytes = reclaimed_exclusive_bytes.saturating_add(obj.size);
+                }
+            }
+        }
+
+        next.extents = next_extents;
+        next.lower_extents = next_lower;
+        next.content_rev = ContentRevision(inode.content_rev.0 + 1);
+        next.mtime_ns = now_ns;
+        next.ctime_ns = now_ns;
+        Ok((next, retired_blobs, reclaimed_exclusive_bytes))
+    }
+
+    /// Extends sparse file size for `fallocate` when `!keep_size` (`FS-012`).
+    pub fn allocate_range_inode(
+        &self,
+        inode: &InodeMeta,
+        keep_size: bool,
+        offset: u64,
+        len: u64,
+        now_ns: u64,
+    ) -> InodeMeta {
+        let mut next = inode.clone();
+        if !keep_size {
+            let target_end = offset.saturating_add(len);
+            if target_end > next.size {
+                next.size = target_end;
+                next.content_rev = ContentRevision(inode.content_rev.0 + 1);
+                next.mtime_ns = now_ns;
+                next.ctime_ns = now_ns;
+            }
+        }
+        next
+    }
+
+    /// Resolves `SEEK_DATA` / `SEEK_HOLE` across committed inline/upper/lower extents and dirty buffers (`FS-012`).
+    pub fn lseek_hole(
+        &self,
+        inode: &InodeMeta,
+        lower: Option<&dyn FrozenLower>,
+        dirty: Option<&DirtyFileState>,
+        offset: u64,
+        whence: SeekWhence,
+    ) -> FsResult<u64> {
+        let eff_size = dirty.map(|d| d.effective_size(inode.size)).unwrap_or(inode.size);
+        if offset >= eff_size {
+            return Err(FsError::InvalidArgument("ENXIO: offset past EOF".into()));
+        }
+
+        let base_cap = match dirty.and_then(|d| d.truncate_floor) {
+            Some(f) => f.min(eff_size),
+            None => inode.size.min(eff_size),
+        };
+
+        let mut data_intervals: Vec<(u64, u64)> = Vec::new();
+        if base_cap > 0 {
+            if let Some(ref inline) = inode.inline_data {
+                let limit = (inline.len() as u64).min(base_cap) as usize;
+                let mut i = 0usize;
+                while i < limit {
+                    if inline[i] == 0 {
+                        i += 1;
+                        continue;
+                    }
+                    let start = i as u64;
+                    while i < limit && inline[i] != 0 {
+                        i += 1;
+                    }
+                    data_intervals.push((start, i as u64));
+                }
+            }
+
+            for ext in &inode.extents {
+                let s = ext.logical_offset;
+                let e = ext.logical_offset.saturating_add(ext.len).min(base_cap);
+                if s < e {
+                    data_intervals.push((s, e));
+                }
+            }
+
+            for lext in &inode.lower_extents {
+                let s = lext.logical_offset;
+                let e = lext.logical_offset.saturating_add(lext.len).min(base_cap);
+                if s < e {
+                    if let Some(lower_ref) = lower {
+                        let clipped_len = e - s;
+                        let mut cur_low = lext.lower_offset;
+                        let low_end = lext.lower_offset.saturating_add(clipped_len);
+                        while cur_low < low_end {
+                            let Ok(data_start) =
+                                lower_ref.lseek_hole(lext.lower_inode, cur_low, SeekWhence::Data)
+                            else {
+                                break;
+                            };
+                            if data_start < cur_low || data_start >= low_end {
+                                break;
+                            }
+                            let hole_start = match lower_ref.lseek_hole(
+                                lext.lower_inode,
+                                data_start,
+                                SeekWhence::Hole,
+                            ) {
+                                Ok(h) if h > data_start => h.min(low_end),
+                                _ => low_end,
+                            };
+                            let logical_s = s + (data_start - lext.lower_offset);
+                            let logical_e = s + (hole_start - lext.lower_offset);
+                            if logical_s < logical_e {
+                                data_intervals.push((logical_s, logical_e));
+                            }
+                            cur_low = hole_start;
+                        }
+                    } else {
+                        data_intervals.push((s, e));
+                    }
+                }
+            }
+        }
+
+        if let Some(d) = dirty {
+            data_intervals.extend(merge_dirty_intervals(&d.writes, eff_size));
+        }
+
+        data_intervals.sort_by_key(|&(s, e)| (s, e));
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(data_intervals.len());
+        for (s, e) in data_intervals {
+            if s >= e {
+                continue;
+            }
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+
+        match whence {
+            SeekWhence::Data => {
+                for &(s, e) in &merged {
+                    if e > offset {
+                        return Ok(offset.max(s));
+                    }
+                }
+                Err(FsError::InvalidArgument(
+                    "ENXIO: no data at or after offset".into(),
+                ))
+            }
+            SeekWhence::Hole => {
+                for &(s, e) in &merged {
+                    if e > offset {
+                        if s > offset {
+                            return Ok(offset);
+                        }
+                        return Ok(e);
+                    }
+                }
+                Ok(offset)
+            }
+        }
+    }
 }
 
 fn stage_checked(
@@ -649,7 +875,7 @@ fn subtract_intervals(orig_start: u64, orig_len: u64, sorted_cuts: &[(u64, u64)]
         return Vec::new();
     }
     let mut cur = orig_start;
-    let orig_end = orig_start + orig_len;
+    let orig_end = orig_start.saturating_add(orig_len);
     let mut out = Vec::new();
     for &(cs, ce) in sorted_cuts {
         if ce <= cur {

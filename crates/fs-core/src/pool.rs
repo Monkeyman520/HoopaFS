@@ -5,7 +5,8 @@ use crate::cache::{DirtyBufferManager, L1ImmutableBlobCache};
 use crate::error::FsResult;
 use crate::io::{HandleFastPath, HandleRegistry};
 use crate::isolation::{
-    CapabilityRegistry, CapabilitySet, DualTrackQuota, Namespace, QuotaConfig, Session, Workspace,
+    CapabilityRegistry, CapabilitySet, DualTrackQuota, IoThrottle, Namespace, QuotaConfig, Session,
+    Workspace,
 };
 use crate::layout::{FileLayoutEngine, LayoutConfig, OverlayCopyUpMode};
 use crate::maintenance::{HybridGc, PackCompactor, ReaderPinRegistry, ScrubEngine};
@@ -58,6 +59,7 @@ pub struct HoopaCore {
     pins: Arc<ReaderPinRegistry>,
     caps: Arc<CapabilityRegistry>,
     quota: Arc<DualTrackQuota>,
+    throttle: Arc<IoThrottle>,
     handles: Arc<HandleRegistry>,
     fs: Arc<ManagedProvider>,
     ver: Arc<VersionEngine>,
@@ -94,6 +96,7 @@ impl HoopaCore {
             pins.clone(),
         )?);
         let handles = Arc::new(HandleRegistry::new());
+        let throttle = Arc::new(IoThrottle::new());
         let fast_path = Arc::new(HandleFastPath::new(
             meta.clone(),
             txg.clone(),
@@ -102,7 +105,8 @@ impl HoopaCore {
             caps.clone(),
             quota.clone(),
             handles.clone(),
-        ));
+        )
+        .with_throttle(throttle.clone()));
         let fs = Arc::new(ManagedProvider::new(
             meta.clone(),
             txg.clone(),
@@ -145,6 +149,7 @@ impl HoopaCore {
             pins,
             caps,
             quota,
+            throttle,
             handles,
             fs,
             ver,
@@ -246,6 +251,12 @@ impl HoopaCore {
     }
     pub fn quota(&self) -> &Arc<DualTrackQuota> {
         &self.quota
+    }
+    pub fn throttle(&self) -> &Arc<IoThrottle> {
+        &self.throttle
+    }
+    pub fn locks(&self) -> &Arc<crate::provider::AdvisoryLockManager> {
+        self.handles.locks()
     }
     pub fn handles(&self) -> &Arc<HandleRegistry> {
         &self.handles
