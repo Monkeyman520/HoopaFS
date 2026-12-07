@@ -3,7 +3,7 @@ pub mod data_plane;
 pub mod middleware;
 
 use axum::Router;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use std::sync::Arc;
 
 use crate::mcp::mcp_http_handler;
@@ -27,6 +27,14 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/v1/fs/rename", post(data_plane::rename_path))
         .route("/v1/fs/symlink", post(data_plane::symlink_path))
         .route("/v1/fs/batch", post(data_plane::apply_batch_http))
+        .route("/v1/fs/link", post(data_plane::link_path))
+        .route("/v1/fs/punch-hole", post(data_plane::punch_hole_path))
+        .route(
+            "/v1/fs/xattr",
+            get(data_plane::get_xattr)
+                .put(data_plane::put_xattr)
+                .delete(data_plane::delete_xattr),
+        )
         .route("/v1/version/commits/watch", get(data_plane::watch_commits))
         .route("/v1/version/snapshots", post(data_plane::create_snapshot))
         .route(
@@ -49,6 +57,18 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             get(control_plane::list_workspaces).post(control_plane::create_workspace),
         )
         .route("/v1/admin/overlays", post(control_plane::create_overlay))
+        .route(
+            "/v1/admin/workspaces/passthrough",
+            post(control_plane::create_passthrough_workspace),
+        )
+        .route(
+            "/v1/admin/throttle/pool",
+            put(control_plane::set_pool_throttle),
+        )
+        .route(
+            "/v1/admin/workspaces/{id}/throttle",
+            put(control_plane::set_workspace_throttle),
+        )
         .route(
             "/v1/admin/portable-mounts",
             post(control_plane::create_portable_mount),

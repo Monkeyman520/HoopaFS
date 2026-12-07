@@ -4,7 +4,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use fs_core::{
-    BatchOp, CheckpointId, CommitId, FsError, FsResult, RequiredCap, now_unix_ns,
+    BatchOp, CheckpointId, CommitId, FsError, FsResult, RequiredCap, XattrSetFlags, now_unix_ns,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -39,7 +39,7 @@ pub struct SymlinkReq {
     pub target: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum HttpBatchOp {
     WriteFile { path: String, content: String },
@@ -77,7 +77,7 @@ impl From<HttpBatchOp> for BatchOp {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct BatchReq {
     pub ops: Vec<HttpBatchOp>,
 }
@@ -105,6 +105,25 @@ pub struct BranchReq {
 pub struct RollbackReq {
     pub target_commit: u64,
 }
+#[derive(Deserialize)]
+pub struct LinkReq {
+    pub existing: String,
+    pub new_path: String,
+}
+
+#[derive(Deserialize)]
+pub struct PunchHoleReq {
+    pub path: String,
+    pub offset: u64,
+    pub len: u64,
+}
+
+#[derive(Deserialize)]
+pub struct XattrQuery {
+    pub path: String,
+    pub name: Option<String>,
+    pub flags: Option<String>,
+}
 
 async fn run_for_principal<F, R>(
     state: &Arc<DaemonState>,
@@ -112,35 +131,55 @@ async fn run_for_principal<F, R>(
     f: F,
 ) -> Result<R, Response>
 where
-    F: FnOnce(&Arc<DaemonState>, &crate::auth::TokenPrincipal) -> FsResult<R> + Send + 'static,
+    F: Fn(&Arc<DaemonState>, &crate::auth::TokenPrincipal) -> FsResult<R> + Send + Sync + 'static,
     R: Send + 'static,
 {
     let principal = auth_principal(state, headers).map_err(|e| e.into_response())?;
-    let st = Arc::clone(state);
-    state
-        .dispatcher
-        .run(move || {
-            st.core
-                .caps()
-                .check(
-                    principal.workspace_id,
-                    principal.session_id,
-                    &principal.capabilities,
-                    RequiredCap::Read,
-                )
-                .or_else(|e| {
-                    if matches!(e, FsError::PermissionDenied(_)) {
-                        Err(e)
-                    } else {
-                        Ok(())
+    let f = Arc::new(f);
+    let deadline = state.effective_bounded_throttle_deadline(principal.workspace_id);
+    let started = std::time::Instant::now();
+    loop {
+        let st = Arc::clone(state);
+        let p = principal.clone();
+        let f_cl = Arc::clone(&f);
+        let res = state
+            .dispatcher
+            .run(move || {
+                st.core
+                    .caps()
+                    .check(
+                        p.workspace_id,
+                        p.session_id,
+                        &p.capabilities,
+                        RequiredCap::Read,
+                    )
+                    .or_else(|e| {
+                        if matches!(e, FsError::PermissionDenied(_)) {
+                            Err(e)
+                        } else {
+                            Ok(())
+                        }
+                    })?;
+                f_cl(&st, &p)
+            })
+            .await;
+        match res {
+            Ok(val) => return Ok(val),
+            Err(e @ FsError::RateLimited(_)) => {
+                if let Some(max_wait) = deadline {
+                    let elapsed = started.elapsed();
+                    if elapsed < max_wait {
+                        let wait = std::time::Duration::from_millis(2).min(max_wait - elapsed);
+                        tokio::time::sleep(wait).await;
+                        continue;
                     }
-                })?;
-            f(&st, &principal)
-        })
-        .await
-        .map_err(|e| ApiError(e).into_response())
+                }
+                return Err(ApiError(e).into_response());
+            }
+            Err(e) => return Err(ApiError(e).into_response()),
+        }
+    }
 }
-
 pub async fn get_file(
     State(state): State<Arc<DaemonState>>,
     headers: HeaderMap,
@@ -312,7 +351,7 @@ pub async fn apply_batch_http(
     match run_for_principal(&state, &headers, move |st, p| {
         let entry = st.workspaces.get(p.workspace_id)?;
         let ws = effective_workspace(&entry.workspace, p);
-        let ops: Vec<BatchOp> = req.ops.into_iter().map(Into::into).collect();
+        let ops: Vec<BatchOp> = req.ops.iter().cloned().map(Into::into).collect();
         let count = ops.len();
         entry
             .provider
@@ -326,6 +365,146 @@ pub async fn apply_batch_http(
     }
 }
 
+pub async fn link_path(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<LinkReq>,
+) -> Response {
+    match run_for_principal(&state, &headers, move |st, p| {
+        let entry = st.workspaces.get(p.workspace_id)?;
+        let ws = effective_workspace(&entry.workspace, p);
+        entry
+            .provider
+            .link(&ws, &p.to_session(), &req.existing, &req.new_path)?;
+        Ok(json!({ "existing": req.existing, "new_path": req.new_path }))
+    })
+    .await
+    {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+pub async fn punch_hole_path(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<PunchHoleReq>,
+) -> Response {
+    match run_for_principal(&state, &headers, move |st, p| {
+        let entry = st.workspaces.get(p.workspace_id)?;
+        let ws = effective_workspace(&entry.workspace, p);
+        entry.provider.punch_hole(
+            &ws,
+            &p.to_session(),
+            &req.path,
+            req.offset,
+            req.len,
+            now_unix_ns(),
+        )?;
+        Ok(json!({ "path": req.path, "offset": req.offset, "len": req.len }))
+    })
+    .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+pub async fn get_xattr(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Query(q): Query<XattrQuery>,
+) -> Response {
+    match run_for_principal(&state, &headers, move |st, p| {
+        let entry = st.workspaces.get(p.workspace_id)?;
+        let ws = effective_workspace(&entry.workspace, p);
+        match &q.name {
+            Some(name) => {
+                let val = entry.provider.getxattr(&ws, &p.to_session(), &q.path, name)?;
+                Ok(json!({
+                    "path": q.path,
+                    "name": name,
+                    "value_bytes": val,
+                    "value_utf8": String::from_utf8_lossy(&val),
+                }))
+            }
+            None => {
+                let names = entry.provider.listxattr(&ws, &p.to_session(), &q.path)?;
+                Ok(json!({ "path": q.path, "names": names }))
+            }
+        }
+    })
+    .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+pub async fn put_xattr(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Query(q): Query<XattrQuery>,
+    body: Bytes,
+) -> Response {
+    match run_for_principal(&state, &headers, move |st, p| {
+        let entry = st.workspaces.get(p.workspace_id)?;
+        let ws = effective_workspace(&entry.workspace, p);
+        let name = q
+            .name
+            .as_deref()
+            .ok_or_else(|| FsError::InvalidArgument("missing xattr name query parameter".into()))?;
+        let flags = match q.flags.as_deref() {
+            None | Some("default") => XattrSetFlags::Default,
+            Some("create") => XattrSetFlags::Create,
+            Some("replace") => XattrSetFlags::Replace,
+            Some(other) => {
+                return Err(FsError::InvalidArgument(format!(
+                    "invalid xattr flags {other:?}"
+                )));
+            }
+        };
+        entry.provider.setxattr(
+            &ws,
+            &p.to_session(),
+            &q.path,
+            name,
+            &body,
+            flags,
+            now_unix_ns(),
+        )?;
+        Ok(json!({ "path": q.path, "name": name, "len": body.len() }))
+    })
+    .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+pub async fn delete_xattr(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Query(q): Query<XattrQuery>,
+) -> Response {
+    match run_for_principal(&state, &headers, move |st, p| {
+        let entry = st.workspaces.get(p.workspace_id)?;
+        let ws = effective_workspace(&entry.workspace, p);
+        let name = q
+            .name
+            .as_deref()
+            .ok_or_else(|| FsError::InvalidArgument("missing xattr name query parameter".into()))?;
+        entry
+            .provider
+            .removexattr(&ws, &p.to_session(), &q.path, name, now_unix_ns())?;
+        Ok(json!({ "path": q.path, "removed": name }))
+    })
+    .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(resp) => resp,
+    }
+}
 pub async fn watch_commits(
     State(state): State<Arc<DaemonState>>,
     headers: HeaderMap,
@@ -333,6 +512,9 @@ pub async fn watch_commits(
 ) -> Response {
     match run_for_principal(&state, &headers, move |st, p| {
         let entry = st.workspaces.get(p.workspace_id)?;
+        if !entry.provider.capabilities().supports_versioning {
+            return Err(FsError::NotSupported);
+        }
         st.core.ver().watch_commits(
             entry.workspace.branch_id,
             q.from_seq,
@@ -354,13 +536,16 @@ pub async fn create_snapshot(
     match run_for_principal(&state, &headers, move |st, p| {
         let entry = st.workspaces.get(p.workspace_id)?;
         let ws = effective_workspace(&entry.workspace, p);
+        if !entry.provider.capabilities().supports_versioning {
+            return Err(FsError::NotSupported);
+        }
         st.core
             .caps()
             .check(ws.id, p.session_id, &ws.capabilities, RequiredCap::VersionAdmin)?;
         st.core.ver().create_snapshot(
             ws.volume_id,
             ws.branch_id,
-            req.name,
+            req.name.clone(),
             req.durable.unwrap_or(true),
             now_unix_ns(),
         )
@@ -379,6 +564,9 @@ pub async fn create_checkpoint(
     match run_for_principal(&state, &headers, move |st, p| {
         let entry = st.workspaces.get(p.workspace_id)?;
         let ws = effective_workspace(&entry.workspace, p);
+        if !entry.provider.capabilities().supports_versioning {
+            return Err(FsError::NotSupported);
+        }
         st.core
             .caps()
             .check(ws.id, p.session_id, &ws.capabilities, RequiredCap::VersionAdmin)?;
@@ -403,6 +591,9 @@ pub async fn rollback_checkpoint(
     match run_for_principal(&state, &headers, move |st, p| {
         let entry = st.workspaces.get(p.workspace_id)?;
         let ws = effective_workspace(&entry.workspace, p);
+        if !entry.provider.capabilities().supports_versioning {
+            return Err(FsError::NotSupported);
+        }
         st.core
             .caps()
             .check(ws.id, p.session_id, &ws.capabilities, RequiredCap::VersionAdmin)?;
@@ -426,12 +617,15 @@ pub async fn create_branch(
     match run_for_principal(&state, &headers, move |st, p| {
         let entry = st.workspaces.get(p.workspace_id)?;
         let ws = effective_workspace(&entry.workspace, p);
+        if !entry.provider.capabilities().supports_versioning {
+            return Err(FsError::NotSupported);
+        }
         st.core
             .caps()
             .check(ws.id, p.session_id, &ws.capabilities, RequiredCap::VersionAdmin)?;
         st.core.ver().create_branch(
             ws.volume_id,
-            req.name,
+            req.name.clone(),
             CommitId(req.base_commit),
             now_unix_ns(),
         )
@@ -451,6 +645,9 @@ pub async fn rollback_branch(
     match run_for_principal(&state, &headers, move |st, p| {
         let entry = st.workspaces.get(p.workspace_id)?;
         let ws = effective_workspace(&entry.workspace, p);
+        if !entry.provider.capabilities().supports_versioning {
+            return Err(FsError::NotSupported);
+        }
         st.core
             .caps()
             .check(ws.id, p.session_id, &ws.capabilities, RequiredCap::VersionAdmin)?;

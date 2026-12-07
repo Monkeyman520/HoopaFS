@@ -47,4 +47,28 @@ impl DaemonState {
             fuse_mgr,
         })
     }
+
+    /// Returns the minimum bounded wait deadline configured on either workspace or pool
+    /// when `IoThrottle` is in `BoundedThrottle` mode.
+    pub fn effective_bounded_throttle_deadline(
+        &self,
+        ws_id: fs_core::WorkspaceId,
+    ) -> Option<std::time::Duration> {
+        let mut best: Option<u64> = None;
+        for cfg in [
+            self.core.throttle().workspace_config(ws_id),
+            self.core.throttle().pool_config(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let fs_core::ThrottleMode::BoundedThrottle { deadline_ms } = cfg.mode {
+                best = Some(match best {
+                    Some(prev) => prev.min(deadline_ms),
+                    None => deadline_ms,
+                });
+            }
+        }
+        best.map(std::time::Duration::from_millis)
+    }
 }

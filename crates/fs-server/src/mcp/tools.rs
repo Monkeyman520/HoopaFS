@@ -1,6 +1,6 @@
 use fs_core::{
     BatchOp, BranchId, CapabilitySet, ChangeSummary, CheckpointId, CommitId, FsError, FsResult,
-    RequiredCap, VolumeId, Workspace, now_unix_ns,
+    RequiredCap, VolumeId, Workspace, XattrSetFlags, now_unix_ns,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -50,6 +50,24 @@ pub fn list_tools() -> Vec<McpToolDef> {
         })),
         tool("symlink", "Create a symbolic link", json!({
             "type": "object", "properties": { "link_path": { "type": "string" }, "target": { "type": "string" } }, "required": ["link_path", "target"]
+        })),
+        tool("link", "Create a hard link (FS-009)", json!({
+            "type": "object", "properties": { "existing": { "type": "string" }, "new_path": { "type": "string" } }, "required": ["existing", "new_path"]
+        })),
+        tool("punch_hole", "Deallocate a byte range / punch a sparse hole (FS-012)", json!({
+            "type": "object", "properties": { "path": { "type": "string" }, "offset": { "type": "integer" }, "len": { "type": "integer" } }, "required": ["path", "offset", "len"]
+        })),
+        tool("get_xattr", "Read an extended attribute (FS-013)", json!({
+            "type": "object", "properties": { "path": { "type": "string" }, "name": { "type": "string" } }, "required": ["path", "name"]
+        })),
+        tool("set_xattr", "Set an extended attribute (FS-013)", json!({
+            "type": "object", "properties": { "path": { "type": "string" }, "name": { "type": "string" }, "value": { "type": "string" }, "flags": { "type": "string" } }, "required": ["path", "name", "value"]
+        })),
+        tool("list_xattr", "List extended attribute names on a path (FS-013)", json!({
+            "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"]
+        })),
+        tool("remove_xattr", "Remove an extended attribute (FS-013)", json!({
+            "type": "object", "properties": { "path": { "type": "string" }, "name": { "type": "string" } }, "required": ["path", "name"]
         })),
         tool("apply_batch", "Atomically apply multiple file/dir operations (INV-030)", json!({
             "type": "object", "properties": { "ops": { "type": "array" } }, "required": ["ops"]
@@ -130,14 +148,33 @@ pub async fn call_tool(
     name: &str,
     args: Value,
 ) -> McpToolResult {
-    let dispatcher = Arc::clone(&state.dispatcher);
-    let state_cloned = Arc::clone(state);
-    let principal = principal.clone();
-    let name = name.to_string();
-
-    let res: FsResult<Value> = dispatcher
-        .run(move || execute_tool_sync(&state_cloned, &principal, &name, args))
-        .await;
+    let deadline = state.effective_bounded_throttle_deadline(principal.workspace_id);
+    let started = std::time::Instant::now();
+    let res: FsResult<Value> = loop {
+        let dispatcher = Arc::clone(&state.dispatcher);
+        let state_cloned = Arc::clone(state);
+        let p_cl = principal.clone();
+        let name_cl = name.to_string();
+        let args_cl = args.clone();
+        let attempt = dispatcher
+            .run(move || execute_tool_sync(&state_cloned, &p_cl, &name_cl, args_cl))
+            .await;
+        match attempt {
+            Ok(v) => break Ok(v),
+            Err(e @ FsError::RateLimited(_)) => {
+                if let Some(max_wait) = deadline {
+                    let elapsed = started.elapsed();
+                    if elapsed < max_wait {
+                        let wait = std::time::Duration::from_millis(2).min(max_wait - elapsed);
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                }
+                break Err(e);
+            }
+            Err(e) => break Err(e),
+        }
+    };
 
     match res {
         Ok(val) => McpToolResult::text(val),
@@ -151,6 +188,9 @@ fn format_fs_error(e: &FsError) -> String {
         FsError::NamespaceEscape(m) => format!("EACCES_ESCAPE: {}", m),
         FsError::PermissionDenied(m) => format!("EACCES: {}", m),
         FsError::QuotaExceeded(m) => format!("EDQUOT: {}", m),
+        FsError::RateLimited(m) => format!("EAGAIN_RATELIMIT: {}", m),
+        FsError::WouldBlock(m) => format!("EAGAIN: {}", m),
+        FsError::TooManyLinks => "EMLINK: too many hard links".to_string(),
         FsError::NotFound => "ENOENT: not found".to_string(),
         FsError::AlreadyExists => "EEXIST: already exists".to_string(),
         FsError::NotEmpty => "ENOTEMPTY: directory not empty".to_string(),
@@ -185,6 +225,20 @@ fn execute_tool_sync(
         })?;
     let now = now_unix_ns();
     let p = &entry.provider;
+    if !p.capabilities().supports_versioning
+        && matches!(
+            name,
+            "watch_commits"
+                | "create_snapshot"
+                | "create_ephemeral_checkpoint"
+                | "rollback_ephemeral_checkpoint"
+                | "create_branch"
+                | "rollback"
+                | "commit_branch"
+        )
+    {
+        return Err(FsError::NotSupported);
+    }
 
     let get_str = |k: &str| -> FsResult<String> {
         args.get(k)
@@ -243,6 +297,62 @@ fn execute_tool_sync(
             let target = get_str("target")?;
             let ino = p.symlink(&ws, &sess, &link_path, &target, now)?;
             Ok(json!({ "inode_id": ino.0 }))
+        }
+        "link" => {
+            let existing = get_str("existing")?;
+            let new_path = get_str("new_path")?;
+            p.link(&ws, &sess, &existing, &new_path)?;
+            Ok(json!({ "existing": existing, "new_path": new_path }))
+        }
+        "punch_hole" => {
+            let path = get_str("path")?;
+            let offset = args
+                .get("offset")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing offset".into()))?;
+            let len = args
+                .get("len")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing len".into()))?;
+            p.punch_hole(&ws, &sess, &path, offset, len, now)?;
+            Ok(json!({ "path": path, "offset": offset, "len": len }))
+        }
+        "get_xattr" => {
+            let path = get_str("path")?;
+            let xname = get_str("name")?;
+            let val = p.getxattr(&ws, &sess, &path, &xname)?;
+            Ok(json!({
+                "path": path,
+                "name": xname,
+                "value_bytes": val,
+                "value_utf8": String::from_utf8_lossy(&val),
+            }))
+        }
+        "set_xattr" => {
+            let path = get_str("path")?;
+            let xname = get_str("name")?;
+            let value = get_str("value")?;
+            let flags = match args.get("flags").and_then(|v| v.as_str()) {
+                None | Some("default") => XattrSetFlags::Default,
+                Some("create") => XattrSetFlags::Create,
+                Some("replace") => XattrSetFlags::Replace,
+                Some(other) => {
+                    return Err(FsError::InvalidArgument(format!("invalid xattr flags {other:?}")));
+                }
+            };
+            p.setxattr(&ws, &sess, &path, &xname, value.as_bytes(), flags, now)?;
+            Ok(json!({ "path": path, "name": xname, "len": value.len() }))
+        }
+        "list_xattr" => {
+            let path = get_str("path")?;
+            let names = p.listxattr(&ws, &sess, &path)?;
+            Ok(json!({ "path": path, "names": names }))
+        }
+        "remove_xattr" => {
+            let path = get_str("path")?;
+            let xname = get_str("name")?;
+            p.removexattr(&ws, &sess, &path, &xname, now)?;
+            Ok(json!({ "path": path, "removed": xname }))
         }
         "apply_batch" => {
             let raw_ops = args

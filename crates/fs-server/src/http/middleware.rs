@@ -26,6 +26,9 @@ impl IntoResponse for ApiError {
             FsError::Conflict(_) => (StatusCode::CONFLICT, "ECONFLICT"),
             FsError::StaleEpoch => (StatusCode::GONE, "ESTALE"),
             FsError::QuotaExceeded(_) => (StatusCode::TOO_MANY_REQUESTS, "EDQUOT"),
+            FsError::RateLimited(_) => (StatusCode::TOO_MANY_REQUESTS, "EAGAIN"),
+            FsError::WouldBlock(_) => (StatusCode::CONFLICT, "EAGAIN"),
+            FsError::TooManyLinks => (StatusCode::BAD_REQUEST, "EMLINK"),
             FsError::NoSpace => (StatusCode::INSUFFICIENT_STORAGE, "ENOSPC"),
             FsError::NotSupported | FsError::CapabilityUnsupported(_) => {
                 (StatusCode::NOT_IMPLEMENTED, "ENOTSUP")

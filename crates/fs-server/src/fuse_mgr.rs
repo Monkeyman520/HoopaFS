@@ -27,6 +27,7 @@ pub struct FuseMountInfo {
     pub workspace_id: u64,
     pub mountpoint: PathBuf,
     pub coherence: FuseCoherenceMode,
+    pub mmap_supported: bool,
 }
 
 struct ActiveMount {
@@ -67,12 +68,14 @@ impl FuseMountManager {
             passthrough: req.passthrough,
         };
         let mounted = FuserMount::mount(self.core.clone(), entry.provider, ws, sess, cfg)?;
+        let mmap_supported = mounted.mmap_supported();
         let mount_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let info = FuseMountInfo {
             mount_id,
             workspace_id: req.workspace_id,
             mountpoint: req.mountpoint,
             coherence: req.coherence,
+            mmap_supported,
         };
         self.mounts.lock().insert(
             mount_id,

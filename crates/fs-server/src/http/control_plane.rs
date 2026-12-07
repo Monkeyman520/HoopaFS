@@ -3,7 +3,8 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use fs_core::{
-    CapabilitySet, OverlayCopyUpMode, PortabilityProfile, QuotaConfig, VolumeId, WorkspaceId,
+    CapabilitySet, ContainmentPolicy, OverlayCopyUpMode, PortabilityProfile, QuotaConfig,
+    ThrottleConfig, VolumeId, WorkspaceId,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -13,8 +14,8 @@ use crate::fuse_mgr::MountFuseReq;
 use crate::http::middleware::{ApiError, auth_admin};
 use crate::state::DaemonState;
 use crate::workspace_registry::{
-    CreateManagedWorkspaceReq, CreateOverlayWorkspaceReq, OverlayLowerSpec,
-    CreatePortableRoWorkspaceReq,
+    CreateManagedWorkspaceReq, CreateOverlayWorkspaceReq, CreatePassthroughWorkspaceReq,
+    CreatePortableRoWorkspaceReq, OverlayLowerSpec,
 };
 
 #[derive(Deserialize)]
@@ -34,6 +35,8 @@ pub struct CreateWorkspaceBody {
     pub quota: Option<QuotaConfig>,
     #[serde(default)]
     pub ephemeral: bool,
+    #[serde(default)]
+    pub throttle: Option<ThrottleConfig>,
 }
 
 #[derive(Deserialize)]
@@ -49,6 +52,8 @@ pub struct CreateOverlayBody {
     pub quota: Option<QuotaConfig>,
     #[serde(default)]
     pub ephemeral: bool,
+    #[serde(default)]
+    pub throttle: Option<ThrottleConfig>,
 }
 
 #[derive(Deserialize)]
@@ -63,6 +68,27 @@ pub struct CreatePortableMountBody {
     pub quota: Option<QuotaConfig>,
 }
 
+#[derive(Deserialize)]
+pub struct CreatePassthroughBody {
+    pub workspace_id: Option<u64>,
+    pub host_root: std::path::PathBuf,
+    #[serde(default)]
+    pub containment_policy: ContainmentPolicy,
+    #[serde(default)]
+    pub portable: bool,
+    pub capabilities: Option<CapabilitySet>,
+    pub quota: Option<QuotaConfig>,
+    #[serde(default)]
+    pub throttle: Option<ThrottleConfig>,
+    #[serde(default)]
+    pub ephemeral: bool,
+}
+
+#[derive(Deserialize)]
+pub struct SetThrottleBody {
+    #[serde(default)]
+    pub throttle: Option<ThrottleConfig>,
+}
 #[derive(Deserialize)]
 pub struct IssueTokenBody {
     pub workspace_id: u64,
@@ -150,10 +176,15 @@ pub async fn create_workspace(
                 quota: req.quota.unwrap_or_default(),
                 ephemeral: req.ephemeral,
             })?;
+            if let Some(t) = req.throttle {
+                st.workspaces
+                    .set_workspace_throttle(entry.workspace.id, Some(t))?;
+            }
             Ok(json!({
                 "workspace_id": entry.workspace.id.0,
                 "volume_id": entry.workspace.volume_id.0,
                 "branch_id": entry.workspace.branch_id.0,
+                "capabilities": entry.provider.capabilities(),
             }))
         })
         .await
@@ -193,11 +224,16 @@ pub async fn create_overlay(
                 quota: req.quota.unwrap_or_default(),
                 ephemeral: req.ephemeral,
             })?;
+            if let Some(t) = req.throttle {
+                st.workspaces
+                    .set_workspace_throttle(entry.workspace.id, Some(t))?;
+            }
             Ok(json!({
                 "workspace_id": entry.workspace.id.0,
                 "volume_id": entry.workspace.volume_id.0,
                 "branch_id": entry.workspace.branch_id.0,
                 "lower_origin": entry.lower_origin,
+                "capabilities": entry.provider.capabilities(),
             }))
         })
         .await
@@ -248,6 +284,81 @@ pub async fn create_portable_mount(
     }
 }
 
+pub async fn create_passthrough_workspace(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreatePassthroughBody>,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    let st = Arc::clone(&state);
+    match state
+        .dispatcher
+        .run(move || {
+            let entry = st
+                .workspaces
+                .create_passthrough(CreatePassthroughWorkspaceReq {
+                    workspace_id: req.workspace_id,
+                    host_root: req.host_root,
+                    containment_policy: req.containment_policy,
+                    portability: if req.portable {
+                        PortabilityProfile::Portable
+                    } else {
+                        PortabilityProfile::Native
+                    },
+                    capabilities: req.capabilities.unwrap_or_else(CapabilitySet::read_write),
+                    quota: req.quota.unwrap_or_default(),
+                    throttle: req.throttle,
+                    ephemeral: req.ephemeral,
+                })?;
+            Ok(json!({
+                "workspace_id": entry.workspace.id.0,
+                "is_passthrough": entry.is_passthrough,
+                "containment_level": entry.containment_level,
+                "capabilities": entry.provider.capabilities(),
+            }))
+        })
+        .await
+    {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => ApiError(e).into_response(),
+    }
+}
+
+pub async fn set_pool_throttle(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<SetThrottleBody>,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    state.workspaces.set_pool_throttle(req.throttle);
+    (StatusCode::OK, Json(json!({ "pool_throttle": req.throttle }))).into_response()
+}
+
+pub async fn set_workspace_throttle(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+    Json(req): Json<SetThrottleBody>,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    match state
+        .workspaces
+        .set_workspace_throttle(WorkspaceId(id), req.throttle)
+    {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "workspace_id": id, "throttle": req.throttle })),
+        )
+            .into_response(),
+        Err(e) => ApiError(e).into_response(),
+    }
+}
 pub async fn delete_workspace(
     State(state): State<Arc<DaemonState>>,
     headers: HeaderMap,

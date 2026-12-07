@@ -1,8 +1,10 @@
 use fs_core::{
-    BranchId, CapabilitySet, CommitId, FilesystemProvider, FrozenLower, FsError, FsResult,
-    HoopaCore, LowerOrigin, OverlayCopyUpMode, PortabilityProfile, QuotaConfig, ROOT_INODE_ID,
-    SnapshotLower, VolumeId, Workspace, WorkspaceId,
+    BranchId, CapabilitySet, CommitId, ContainmentLevel, ContainmentPolicy, FilesystemProvider,
+    FrozenLower, FsError, FsResult, HoopaCore, LowerOrigin, OverlayCopyUpMode, PortabilityProfile,
+    ProviderCapabilities, QuotaConfig, ROOT_INODE_ID, SnapshotLower, ThrottleConfig, VolumeId,
+    Workspace, WorkspaceId,
 };
+use fs_platform::{PassthroughConfig, PassthroughProvider};
 use fs_storage::HostDirFrozenLower;
 use fs_image::{ImageViewSelector, PortableImageLower};
 use parking_lot::RwLock;
@@ -61,12 +63,25 @@ pub struct CreatePortableRoWorkspaceReq {
     pub portability: PortabilityProfile,
     pub quota: QuotaConfig,
 }
+#[derive(Debug, Clone)]
+pub struct CreatePassthroughWorkspaceReq {
+    pub workspace_id: Option<u64>,
+    pub host_root: PathBuf,
+    pub containment_policy: ContainmentPolicy,
+    pub portability: PortabilityProfile,
+    pub capabilities: CapabilitySet,
+    pub quota: QuotaConfig,
+    pub throttle: Option<ThrottleConfig>,
+    pub ephemeral: bool,
+}
 
 #[derive(Clone)]
 pub struct WorkspaceEntry {
     pub workspace: Workspace,
     pub provider: Arc<dyn FilesystemProvider>,
     pub lower_origin: Option<LowerOrigin>,
+    pub is_passthrough: bool,
+    pub containment_level: Option<ContainmentLevel>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +90,9 @@ pub struct WorkspaceSummary {
     pub volume_id: u64,
     pub branch_id: u64,
     pub is_overlay: bool,
+    pub is_passthrough: bool,
+    pub containment_level: Option<ContainmentLevel>,
+    pub capabilities: ProviderCapabilities,
     pub lower_origin: Option<LowerOrigin>,
 }
 
@@ -126,6 +144,8 @@ impl WorkspaceRegistry {
             workspace: ws,
             provider: self.core.fs().clone(),
             lower_origin: None,
+            is_passthrough: false,
+            containment_level: None,
         };
         self.entries.write().insert(ws_id, entry.clone());
         Ok(entry)
@@ -181,6 +201,8 @@ impl WorkspaceRegistry {
             workspace: ws,
             provider,
             lower_origin: Some(lower.origin().clone()),
+            is_passthrough: false,
+            containment_level: None,
         };
         self.entries.write().insert(ws_id, entry.clone());
         Ok(entry)
@@ -207,6 +229,69 @@ impl WorkspaceRegistry {
         })
     }
 
+    pub fn create_passthrough(
+        &self,
+        req: CreatePassthroughWorkspaceReq,
+    ) -> FsResult<WorkspaceEntry> {
+        let ws_id = WorkspaceId(
+            req.workspace_id
+                .unwrap_or_else(|| self.next_ws_id.fetch_add(1, Ordering::Relaxed)),
+        );
+        if self.entries.read().contains_key(&ws_id) {
+            return Err(FsError::AlreadyExists);
+        }
+        let provider = PassthroughProvider::open_with_core(
+            PassthroughConfig {
+                root_path: req.host_root,
+                containment_policy: req.containment_policy,
+                xattr_limits: Default::default(),
+            },
+            &self.core,
+        )?;
+        let containment_level = Some(provider.capabilities().containment_level);
+        let ws = self.core.open_workspace(
+            ws_id,
+            VolumeId(0),
+            BranchId(0),
+            ROOT_INODE_ID,
+            req.portability,
+            req.capabilities,
+            req.quota,
+            req.ephemeral,
+        );
+        if let Some(cfg) = req.throttle {
+            self.core.throttle().register_workspace(ws_id, cfg);
+        }
+        let entry = WorkspaceEntry {
+            workspace: ws,
+            provider: Arc::new(provider),
+            lower_origin: None,
+            is_passthrough: true,
+            containment_level,
+        };
+        self.entries.write().insert(ws_id, entry.clone());
+        Ok(entry)
+    }
+
+    pub fn set_workspace_throttle(
+        &self,
+        ws_id: WorkspaceId,
+        cfg: Option<ThrottleConfig>,
+    ) -> FsResult<()> {
+        if !self.entries.read().contains_key(&ws_id) {
+            return Err(FsError::NotFound);
+        }
+        match cfg {
+            Some(c) => self.core.throttle().register_workspace(ws_id, c),
+            None => self.core.throttle().clear_workspace(ws_id),
+        }
+        Ok(())
+    }
+
+    pub fn set_pool_throttle(&self, cfg: Option<ThrottleConfig>) {
+        self.core.throttle().set_pool_limit(cfg);
+    }
+
     pub fn get(&self, ws_id: WorkspaceId) -> FsResult<WorkspaceEntry> {
         self.entries
             .read()
@@ -222,6 +307,7 @@ impl WorkspaceRegistry {
             .remove(&ws_id)
             .ok_or(FsError::NotFound)?;
         self.core.caps().revoke_workspace(ws_id);
+        self.core.throttle().clear_workspace(ws_id);
         if entry.lower_origin.is_some() {
             self.core
                 .fast_path()
@@ -239,6 +325,9 @@ impl WorkspaceRegistry {
                 volume_id: e.workspace.volume_id.0,
                 branch_id: e.workspace.branch_id.0,
                 is_overlay: e.lower_origin.is_some(),
+                is_passthrough: e.is_passthrough,
+                containment_level: e.containment_level,
+                capabilities: e.provider.capabilities(),
                 lower_origin: e.lower_origin.clone(),
             })
             .collect()

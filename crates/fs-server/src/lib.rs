@@ -12,7 +12,8 @@ pub use http::build_router;
 pub use runtime::BlockingDispatcher;
 pub use state::{DaemonState, ServerConfig};
 pub use workspace_registry::{
-    CreateManagedWorkspaceReq, CreateOverlayWorkspaceReq, CreatePortableRoWorkspaceReq,
+    CreateManagedWorkspaceReq, CreateOverlayWorkspaceReq, CreatePassthroughWorkspaceReq,
+    CreatePortableRoWorkspaceReq,
     OverlayLowerSpec, WorkspaceEntry,
     WorkspaceRegistry, WorkspaceSummary,
 };
