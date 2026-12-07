@@ -5,6 +5,7 @@ members = [
     "crates/fs-storage",
     "crates/fs-platform",
     "crates/fs-server",
+    "crates/fs-image",
     "crates/fs-cli",
     "tests",
 ]
@@ -35,3 +36,4 @@ fs-core = { path = "crates/fs-core" }
 fs-storage = { path = "crates/fs-storage" }
 fs-platform = { path = "crates/fs-platform" }
 fs-server = { path = "crates/fs-server" }
+fs-image = { path = "crates/fs-image" }
