@@ -1,0 +1,19 @@
+[package]
+name = "fs-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fs-cli"
+path = "src/main.rs"
+
+[dependencies]
+fs-core.workspace = true
+fs-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
