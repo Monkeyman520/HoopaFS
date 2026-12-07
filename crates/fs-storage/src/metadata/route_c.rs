@@ -781,9 +781,26 @@ impl RouteCMetadataStore {
         summary: ChangeSummary,
         now_ns: u64,
     ) -> FsResult<CommitNode> {
+        self.publish_commit_with_lineage_in_tx(
+            tx, global, branch_id, None, None, message, summary, now_ns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_commit_with_lineage_in_tx(
+        &self,
+        tx: &redb::WriteTransaction,
+        global: &mut RcGlobalState,
+        branch_id: BranchId,
+        custom_parents: Option<Vec<CommitId>>,
+        custom_lineage: Option<LogicalLineageId>,
+        message: Option<String>,
+        summary: ChangeSummary,
+        now_ns: u64,
+    ) -> FsResult<CommitNode> {
         let mut branch = Self::load_branch_w(tx, branch_id)?;
         let commit_id = CommitId(Self::alloc_id(global, 1));
-        let lineage_id = LogicalLineageId(Self::alloc_id(global, 1));
+        let lineage_id = custom_lineage.unwrap_or_else(|| LogicalLineageId(Self::alloc_id(global, 1)));
         global.feed_seq += 1;
         let seq = global.feed_seq;
 
@@ -793,11 +810,12 @@ impl RouteCMetadataStore {
             0
         };
 
+        let parents = custom_parents.unwrap_or_else(|| vec![branch.meta.head_commit]);
         let node = CommitNode {
             id: commit_id,
             volume_id: branch.meta.volume_id,
             branch_id,
-            parents: vec![branch.meta.head_commit],
+            parents,
             lineage_id,
             active_rev: branch.meta.active_rev,
             message,
@@ -2269,6 +2287,78 @@ impl MetadataStore for RouteCMetadataStore {
         }
         tx.abort().map_err(|e| FsError::Io(e.to_string()))?;
         Ok(issues)
+    }
+
+    fn list_volumes(&self) -> FsResult<Vec<VolumeId>> {
+        let rx = self.db.begin_read().map_err(|e| FsError::Io(e.to_string()))?;
+        let global = Self::load_global_r(&rx)?;
+        let mut out: Vec<VolumeId> = global.volumes.into_iter().map(|(v, _)| v).collect();
+        out.sort_by_key(|v| v.0);
+        out.dedup();
+        Ok(out)
+    }
+
+    fn list_commits(&self, volume: VolumeId) -> FsResult<Vec<CommitNode>> {
+        let rx = self.db.begin_read().map_err(|e| FsError::Io(e.to_string()))?;
+        let ctab = rx
+            .open_table(COMMIT_TABLE)
+            .map_err(|e| FsError::Io(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in ctab.iter().map_err(|e| FsError::Io(e.to_string()))? {
+            let (_, v) = item.map_err(|e| FsError::Io(e.to_string()))?;
+            let rec: RcCommitRecord =
+                serde_json::from_slice(v.value()).map_err(|e| FsError::Io(e.to_string()))?;
+            if rec.node.volume_id == volume {
+                out.push(rec.node);
+            }
+        }
+        out.sort_by_key(|c| c.id.0);
+        Ok(out)
+    }
+
+    fn list_sync_anchors(&self, volume: VolumeId) -> FsResult<Vec<SyncAnchor>> {
+        let rx = self.db.begin_read().map_err(|e| FsError::Io(e.to_string()))?;
+        let global = Self::load_global_r(&rx)?;
+        let mut out: Vec<SyncAnchor> = global
+            .sync_anchors
+            .into_iter()
+            .filter(|a| a.volume_id == volume)
+            .collect();
+        out.sort_by_key(|a| a.anchor_id);
+        Ok(out)
+    }
+
+    fn publish_restored_commit(
+        &self,
+        volume: VolumeId,
+        branch: BranchId,
+        parents: Vec<CommitId>,
+        lineage_id: LogicalLineageId,
+        message: Option<String>,
+        created_ns: u64,
+    ) -> FsResult<CommitNode> {
+        let _g = self.write_lock.lock();
+        let tx = self.begin_write(self.durability == DurabilityMode::Durable)?;
+        let mut global = Self::load_global_w(&tx)?;
+        let b_meta = Self::load_branch_w(&tx, branch)?;
+        if b_meta.meta.volume_id != volume {
+            return Err(FsError::InvalidArgument(
+                "branch belongs to different volume".into(),
+            ));
+        }
+        let node = self.publish_commit_with_lineage_in_tx(
+            &tx,
+            &mut global,
+            branch,
+            Some(parents),
+            Some(lineage_id),
+            message,
+            ChangeSummary::default(),
+            created_ns,
+        )?;
+        Self::save_global_w(&tx, &global)?;
+        tx.commit().map_err(|e| FsError::Io(e.to_string()))?;
+        Ok(node)
     }
 }
 

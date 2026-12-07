@@ -283,6 +283,18 @@ pub trait MetadataStore: Send + Sync {
     fn durable_revision(&self) -> u64;
     fn active_revision(&self, branch: BranchId) -> FsResult<u64>;
     fn verify_integrity(&self) -> FsResult<Vec<String>>;
+    fn list_volumes(&self) -> FsResult<Vec<VolumeId>>;
+    fn list_commits(&self, volume: VolumeId) -> FsResult<Vec<CommitNode>>;
+    fn list_sync_anchors(&self, volume: VolumeId) -> FsResult<Vec<SyncAnchor>>;
+    fn publish_restored_commit(
+        &self,
+        volume: VolumeId,
+        branch: BranchId,
+        parents: Vec<CommitId>,
+        lineage_id: LogicalLineageId,
+        message: Option<String>,
+        created_ns: u64,
+    ) -> FsResult<CommitNode>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

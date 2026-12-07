@@ -10,6 +10,10 @@ pub const MAGIC_PACK: [u8; 8] = *b"HFSPCK01";
 pub const MAGIC_DUAL: [u8; 8] = *b"HFSDUA01";
 pub const MAGIC_DIR: [u8; 8] = *b"HFSDIR01";
 pub const MAGIC_REDB: [u8; 8] = *b"HFSRDB01";
+pub const MAGIC_PFS: [u8; 8] = *b"HPFS0001";
+pub const MAGIC_PFS_FOOTER: [u8; 8] = *b"HPFEND01";
+pub const MAGIC_BACKUP: [u8; 8] = *b"HFSBAK01";
+pub const PFS_BLOCK_SIZE: usize = 64 * 1024;
 
 pub const CURRENT_FORMAT_VERSION: u32 = 1;
 

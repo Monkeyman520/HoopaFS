@@ -791,6 +791,52 @@ impl MetadataStore for RedbSingleFileStore {
     fn verify_integrity(&self) -> FsResult<Vec<String>> {
         self.inner.lock().state.verify_integrity()
     }
+
+    fn list_volumes(&self) -> FsResult<Vec<VolumeId>> {
+        Ok(self.inner.lock().state.list_volumes())
+    }
+
+    fn list_commits(&self, volume: VolumeId) -> FsResult<Vec<CommitNode>> {
+        Ok(self.inner.lock().state.list_commits(volume))
+    }
+
+    fn list_sync_anchors(&self, volume: VolumeId) -> FsResult<Vec<SyncAnchor>> {
+        Ok(self.inner.lock().state.list_sync_anchors(volume))
+    }
+
+    fn publish_restored_commit(
+        &self,
+        volume: VolumeId,
+        branch: BranchId,
+        parents: Vec<CommitId>,
+        lineage_id: LogicalLineageId,
+        message: Option<String>,
+        created_ns: u64,
+    ) -> FsResult<CommitNode> {
+        let mut g = self.inner.lock();
+        let b_vol = g
+            .state
+            .branches
+            .get(&branch)
+            .ok_or(FsError::NotFound)?
+            .meta
+            .volume_id;
+        if b_vol != volume {
+            return Err(FsError::InvalidArgument(
+                "branch belongs to different volume".into(),
+            ));
+        }
+        let node = g.state.publish_commit_with_lineage(
+            branch,
+            Some(parents),
+            Some(lineage_id),
+            message,
+            ChangeSummary::default(),
+            created_ns,
+        )?;
+        self.persist_state(&g, self.durability == DurabilityMode::Durable)?;
+        Ok(node)
+    }
 }
 
 impl BlobStore for RedbSingleFileStore {

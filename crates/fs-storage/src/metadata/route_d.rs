@@ -193,6 +193,14 @@ enum WalOp {
         dentries: Vec<((u64, String), u64)>,
         snap: SnapshotMeta,
     },
+    PublishRestoredCommit {
+        volume_id: VolumeId,
+        branch_id: BranchId,
+        parents: Vec<CommitId>,
+        lineage_id: LogicalLineageId,
+        message: Option<String>,
+        created_ns: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -614,6 +622,23 @@ impl RouteDMetadataStore {
                     },
                 );
                 state.snapshots.insert(snap.id, snap);
+            }
+            WalOp::PublishRestoredCommit {
+                volume_id: _,
+                branch_id,
+                parents,
+                lineage_id,
+                message,
+                created_ns,
+            } => {
+                let _ = state.publish_commit_with_lineage(
+                    branch_id,
+                    Some(parents),
+                    Some(lineage_id),
+                    message,
+                    ChangeSummary::default(),
+                    created_ns,
+                )?;
             }
         }
         Ok(())
@@ -1236,5 +1261,62 @@ impl MetadataStore for RouteDMetadataStore {
 
     fn verify_integrity(&self) -> FsResult<Vec<String>> {
         self.inner.lock().state.verify_integrity()
+    }
+
+    fn list_volumes(&self) -> FsResult<Vec<VolumeId>> {
+        Ok(self.inner.lock().state.list_volumes())
+    }
+
+    fn list_commits(&self, volume: VolumeId) -> FsResult<Vec<CommitNode>> {
+        Ok(self.inner.lock().state.list_commits(volume))
+    }
+
+    fn list_sync_anchors(&self, volume: VolumeId) -> FsResult<Vec<SyncAnchor>> {
+        Ok(self.inner.lock().state.list_sync_anchors(volume))
+    }
+
+    fn publish_restored_commit(
+        &self,
+        volume: VolumeId,
+        branch: BranchId,
+        parents: Vec<CommitId>,
+        lineage_id: LogicalLineageId,
+        message: Option<String>,
+        created_ns: u64,
+    ) -> FsResult<CommitNode> {
+        let mut g = self.inner.lock();
+        let b_vol = g
+            .state
+            .branches
+            .get(&branch)
+            .ok_or(FsError::NotFound)?
+            .meta
+            .volume_id;
+        if b_vol != volume {
+            return Err(FsError::InvalidArgument(
+                "branch belongs to different volume".into(),
+            ));
+        }
+        let node = g.state.publish_commit_with_lineage(
+            branch,
+            Some(parents.clone()),
+            Some(lineage_id),
+            message.clone(),
+            ChangeSummary::default(),
+            created_ns,
+        )?;
+        self.append_wal(
+            &mut g,
+            WalOp::PublishRestoredCommit {
+                volume_id: volume,
+                branch_id: branch,
+                parents,
+                lineage_id,
+                message,
+                created_ns,
+            },
+            self.durability == DurabilityMode::Durable,
+        )?;
+        Ok(node)
     }
 }

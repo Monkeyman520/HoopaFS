@@ -686,8 +686,20 @@ impl MetadataCoreState {
         summary: ChangeSummary,
         now_ns: u64,
     ) -> FsResult<CommitNode> {
+        self.publish_commit_with_lineage(branch_id, None, None, message, summary, now_ns)
+    }
+
+    pub fn publish_commit_with_lineage(
+        &mut self,
+        branch_id: BranchId,
+        custom_parents: Option<Vec<CommitId>>,
+        custom_lineage: Option<LogicalLineageId>,
+        message: Option<String>,
+        summary: ChangeSummary,
+        now_ns: u64,
+    ) -> FsResult<CommitNode> {
         let commit_id = CommitId(self.alloc_id(1));
-        let lineage_id = LogicalLineageId(self.alloc_id(1));
+        let lineage_id = custom_lineage.unwrap_or_else(|| LogicalLineageId(self.alloc_id(1)));
         self.feed_seq += 1;
         let seq = self.feed_seq;
 
@@ -696,11 +708,12 @@ impl MetadataCoreState {
                 .branches
                 .get_mut(&branch_id)
                 .ok_or(FsError::NotFound)?;
+            let parents = custom_parents.unwrap_or_else(|| vec![b.meta.head_commit]);
             let node = CommitNode {
                 id: commit_id,
                 volume_id: b.meta.volume_id,
                 branch_id,
-                parents: vec![b.meta.head_commit],
+                parents,
                 lineage_id,
                 active_rev: b.meta.active_rev,
                 message,
@@ -975,6 +988,34 @@ impl MetadataCoreState {
             });
         }
         Ok(issues)
+    }
+
+    pub fn list_volumes(&self) -> Vec<VolumeId> {
+        let mut out: Vec<VolumeId> = self.volumes.keys().copied().collect();
+        out.sort_by_key(|v| v.0);
+        out
+    }
+
+    pub fn list_commits(&self, volume: VolumeId) -> Vec<CommitNode> {
+        let mut out: Vec<CommitNode> = self
+            .commits
+            .values()
+            .filter(|c| c.node.volume_id == volume)
+            .map(|c| c.node.clone())
+            .collect();
+        out.sort_by_key(|c| c.id.0);
+        out
+    }
+
+    pub fn list_sync_anchors(&self, volume: VolumeId) -> Vec<SyncAnchor> {
+        let mut out: Vec<SyncAnchor> = self
+            .sync_anchors
+            .values()
+            .filter(|a| a.volume_id == volume)
+            .cloned()
+            .collect();
+        out.sort_by_key(|a| a.anchor_id);
+        out
     }
 }
 

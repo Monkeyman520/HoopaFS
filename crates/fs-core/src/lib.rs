@@ -19,6 +19,7 @@ pub use error::{FsError, FsResult};
 pub use format::{
     FormatHeader, CURRENT_FORMAT_VERSION, FORMAT_HEADER_LEN, MAGIC_CKPT, MAGIC_DIR, MAGIC_DUAL,
     MAGIC_PACK, MAGIC_REDB, MAGIC_WAL,
+    MAGIC_BACKUP, MAGIC_PFS, MAGIC_PFS_FOOTER, PFS_BLOCK_SIZE,
 };
 pub use io::{HandleFastPath, HandleRegistry, OpenHandle};
 pub use isolation::{
