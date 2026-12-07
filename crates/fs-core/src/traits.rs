@@ -191,6 +191,13 @@ pub trait MetadataStore: Send + Sync {
         cookie: Option<&ReaddirCookie>,
         limit: usize,
     ) -> FsResult<ReaddirPage>;
+    fn readdir_at_commit(
+        &self,
+        commit: CommitId,
+        parent: InodeId,
+        cookie: Option<&ReaddirCookie>,
+        limit: usize,
+    ) -> FsResult<ReaddirPage>;
 
     fn get_branch(&self, branch: BranchId) -> FsResult<Option<BranchMeta>>;
     fn list_branches(&self, volume: VolumeId) -> FsResult<Vec<BranchMeta>>;

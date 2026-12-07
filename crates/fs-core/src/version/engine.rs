@@ -63,6 +63,10 @@ impl VersionEngine {
         self.hooks.lock().push(hook);
     }
 
+    pub fn unregister_invalidation_hook(&self, hook: &Arc<dyn InvalidationHook>) {
+        self.hooks.lock().retain(|h| !Arc::ptr_eq(h, hook));
+    }
+
     pub fn publish_commit(
         &self,
         branch_id: BranchId,

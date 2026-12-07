@@ -803,6 +803,19 @@ impl MetadataStore for RouteDMetadataStore {
         self.inner.lock().state.readdir(branch, parent, cookie, limit)
     }
 
+    fn readdir_at_commit(
+        &self,
+        commit: CommitId,
+        parent: InodeId,
+        cookie: Option<&ReaddirCookie>,
+        limit: usize,
+    ) -> FsResult<ReaddirPage> {
+        self.inner
+            .lock()
+            .state
+            .readdir_at_commit(commit, parent, cookie, limit)
+    }
+
     fn get_branch(&self, branch: BranchId) -> FsResult<Option<BranchMeta>> {
         Ok(self
             .inner

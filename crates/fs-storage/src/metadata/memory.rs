@@ -107,6 +107,18 @@ impl MetadataStore for MemoryMetadataStore {
         self.state.read().readdir(branch, parent, cookie, limit)
     }
 
+    fn readdir_at_commit(
+        &self,
+        commit: CommitId,
+        parent: InodeId,
+        cookie: Option<&ReaddirCookie>,
+        limit: usize,
+    ) -> FsResult<ReaddirPage> {
+        self.state
+            .read()
+            .readdir_at_commit(commit, parent, cookie, limit)
+    }
+
     fn get_branch(&self, branch: BranchId) -> FsResult<Option<BranchMeta>> {
         Ok(self.state.read().branches.get(&branch).map(|b| b.meta.clone()))
     }

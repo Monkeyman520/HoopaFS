@@ -140,6 +140,19 @@ pub struct ExtentEntry {
     pub len: u64,
 }
 
+/// High-bit namespace partition keeping overlay-mapped lower inodes collision-free from
+/// freshly allocated upper inodes while maintaining stable inode identity across copy-up.
+pub const OVERLAY_LOWER_INO_BASE: u64 = 1u64 << 48;
+
+/// Read-only byte-range reference into a `FrozenLower` file (`Extent Copy-up`, ADR-054).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LowerExtentRef {
+    pub logical_offset: u64,
+    pub lower_inode: InodeId,
+    pub lower_offset: u64,
+    pub len: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InodeMeta {
     pub id: InodeId,
@@ -159,6 +172,14 @@ pub struct InodeMeta {
     pub inline_data: Option<Vec<u8>>,
     pub extents: Vec<ExtentEntry>,
     pub symlink_target: Option<String>,
+    #[serde(default)]
+    pub lower_extents: Vec<LowerExtentRef>,
+    #[serde(default)]
+    pub overlay_whiteout: bool,
+    #[serde(default)]
+    pub overlay_opaque: bool,
+    #[serde(default)]
+    pub overlay_lower_ino: Option<InodeId>,
 }
 
 impl InodeMeta {
@@ -180,6 +201,10 @@ impl InodeMeta {
             inline_data: None,
             extents: Vec::new(),
             symlink_target: None,
+            lower_extents: Vec::new(),
+            overlay_whiteout: false,
+            overlay_opaque: false,
+            overlay_lower_ino: None,
         }
     }
 
@@ -201,6 +226,10 @@ impl InodeMeta {
             inline_data: None,
             extents: Vec::new(),
             symlink_target: None,
+            lower_extents: Vec::new(),
+            overlay_whiteout: false,
+            overlay_opaque: false,
+            overlay_lower_ino: None,
         }
     }
 
@@ -227,6 +256,35 @@ impl InodeMeta {
             inline_data: None,
             extents: Vec::new(),
             symlink_target: Some(target),
+            lower_extents: Vec::new(),
+            overlay_whiteout: false,
+            overlay_opaque: false,
+            overlay_lower_ino: None,
+        }
+    }
+
+    pub fn new_whiteout(id: InodeId, now_ns: u64) -> Self {
+        Self {
+            id,
+            gen: Generation(1),
+            kind: NodeKind::File,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            nlink: 1,
+            content_rev: ContentRevision(1),
+            attr_rev: 1,
+            atime_ns: now_ns,
+            mtime_ns: now_ns,
+            ctime_ns: now_ns,
+            inline_data: None,
+            extents: Vec::new(),
+            symlink_target: None,
+            lower_extents: Vec::new(),
+            overlay_whiteout: true,
+            overlay_opaque: false,
+            overlay_lower_ino: None,
         }
     }
 }

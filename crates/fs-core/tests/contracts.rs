@@ -1,7 +1,8 @@
 use fs_core::{
-    BackendCapabilities, FilesystemProfile, FormatHeader, FsError, CURRENT_FORMAT_VERSION,
-    FORMAT_HEADER_LEN, MAGIC_PACK, MAGIC_WAL,
+    BackendCapabilities, DualTrackQuota, FilesystemProfile, FormatHeader, FsError, QuotaConfig,
+    WorkspaceId, CURRENT_FORMAT_VERSION, FORMAT_HEADER_LEN, MAGIC_PACK, MAGIC_WAL,
 };
+use std::sync::Arc;
 
 #[test]
 fn fs_core_has_zero_forbidden_dependencies() {
@@ -60,4 +61,45 @@ fn filesystem_profile_rejects_durable_on_volatile_backend() {
         .validate(&durable, &volatile)
         .unwrap_err();
     assert!(matches!(err2, FsError::CapabilityUnsupported(_)));
+}
+
+#[test]
+fn dual_track_quota_per_workspace_concurrency_does_not_starve_siblings() {
+    let quota = Arc::new(DualTrackQuota::new(8));
+    let ws1 = WorkspaceId(1);
+    let ws2 = WorkspaceId(2);
+
+    quota.register_workspace(
+        ws1,
+        QuotaConfig {
+            max_concurrent_ops: 2,
+            ..Default::default()
+        },
+    );
+    quota.register_workspace(
+        ws2,
+        QuotaConfig {
+            max_concurrent_ops: 4,
+            ..Default::default()
+        },
+    );
+
+    let p1a = quota.acquire_workspace_op_permit(ws1).unwrap();
+    let p1b = quota.acquire_workspace_op_permit(ws1).unwrap();
+    let err = quota.acquire_workspace_op_permit(ws1).err().expect("ws1 limit hit");
+    assert!(matches!(err, FsError::QuotaExceeded(_)));
+
+    // Sibling workspace ws2 is unaffected and can still run concurrently
+    let p2a = quota.acquire_workspace_op_permit(ws2).unwrap();
+    let p2b = quota.acquire_workspace_op_permit(ws2).unwrap();
+    assert_eq!(quota.in_flight_ops_for(ws1), 2);
+    assert_eq!(quota.in_flight_ops_for(ws2), 2);
+    assert_eq!(quota.total_in_flight_ops(), 4);
+
+    drop(p1a);
+    assert_eq!(quota.in_flight_ops_for(ws1), 1);
+    let _p1c = quota.acquire_workspace_op_permit(ws1).unwrap();
+    drop(p1b);
+    drop(p2a);
+    drop(p2b);
 }

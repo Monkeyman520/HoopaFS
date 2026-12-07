@@ -39,6 +39,7 @@ pub struct WorkspaceQuotaUsage {
 struct QuotaState {
     configs: HashMap<WorkspaceId, QuotaConfig>,
     usage: HashMap<WorkspaceId, WorkspaceQuotaUsage>,
+    per_workspace_in_flight: HashMap<WorkspaceId, usize>,
     in_flight_ops: usize,
     max_concurrent_ops: usize,
 }
@@ -63,6 +64,7 @@ impl DualTrackQuota {
             state: Mutex::new(QuotaState {
                 configs: HashMap::new(),
                 usage: HashMap::new(),
+                per_workspace_in_flight: HashMap::new(),
                 in_flight_ops: 0,
                 max_concurrent_ops: max_concurrent_ops.max(1),
             }),
@@ -79,6 +81,19 @@ impl DualTrackQuota {
         self.state.lock().usage.get(&ws).copied().unwrap_or_default()
     }
 
+    pub fn in_flight_ops_for(&self, ws: WorkspaceId) -> usize {
+        self.state
+            .lock()
+            .per_workspace_in_flight
+            .get(&ws)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn total_in_flight_ops(&self) -> usize {
+        self.state.lock().in_flight_ops
+    }
+
     pub fn acquire_op_permit(self: &Arc<Self>) -> FsResult<OpPermitGuard> {
         let mut g = self.state.lock();
         if g.in_flight_ops >= g.max_concurrent_ops {
@@ -89,6 +104,38 @@ impl DualTrackQuota {
         g.in_flight_ops += 1;
         Ok(OpPermitGuard {
             quota: Arc::clone(self),
+            workspace_id: None,
+        })
+    }
+
+    /// Acquires both a per-workspace concurrent operation permit and a pool-wide permit (`SEC-009`).
+    pub fn acquire_workspace_op_permit(
+        self: &Arc<Self>,
+        ws: WorkspaceId,
+    ) -> FsResult<OpPermitGuard> {
+        let mut g = self.state.lock();
+        if g.in_flight_ops >= g.max_concurrent_ops {
+            return Err(FsError::QuotaExceeded(
+                "pool max concurrent operations limit reached (SEC-009)".into(),
+            ));
+        }
+        let ws_limit = g
+            .configs
+            .get(&ws)
+            .map(|c| c.max_concurrent_ops.max(1))
+            .unwrap_or(g.max_concurrent_ops);
+        let ws_active = g.per_workspace_in_flight.get(&ws).copied().unwrap_or(0);
+        if ws_active >= ws_limit {
+            return Err(FsError::QuotaExceeded(format!(
+                "workspace {:?} concurrent operations limit reached: {} >= {} (SEC-009)",
+                ws, ws_active, ws_limit
+            )));
+        }
+        g.in_flight_ops += 1;
+        *g.per_workspace_in_flight.entry(ws).or_insert(0) += 1;
+        Ok(OpPermitGuard {
+            quota: Arc::clone(self),
+            workspace_id: Some(ws),
         })
     }
 
@@ -180,11 +227,20 @@ impl DualTrackQuota {
 
 pub struct OpPermitGuard {
     quota: Arc<DualTrackQuota>,
+    workspace_id: Option<WorkspaceId>,
 }
 
 impl Drop for OpPermitGuard {
     fn drop(&mut self) {
         let mut g = self.quota.state.lock();
         g.in_flight_ops = g.in_flight_ops.saturating_sub(1);
+        if let Some(ws) = self.workspace_id {
+            if let Some(cnt) = g.per_workspace_in_flight.get_mut(&ws) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    g.per_workspace_in_flight.remove(&ws);
+                }
+            }
+        }
     }
 }

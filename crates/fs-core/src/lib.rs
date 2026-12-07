@@ -25,14 +25,17 @@ pub use isolation::{
     CapabilityRegistry, CapabilitySet, DualTrackQuota, Namespace, OpPermitGuard, QuotaConfig,
     RequiredCap, Session, Workspace, WorkspaceQuotaUsage,
 };
-pub use layout::{FileLayoutEngine, LayoutConfig};
+pub use layout::{FileLayoutEngine, LayoutConfig, OverlayCopyUpMode};
 pub use maintenance::{
     CompactionReport, GcReport, HybridGc, MaintenanceBudget, PackCompactor, ReaderPinGuard,
     ReaderPinRegistry, ScrubEngine, ScrubReport,
 };
 pub use pool::{CoreConfig, HoopaCore, now_unix_ns};
 pub use profile::{BackendCapabilities, FilesystemProfile, PortabilityProfile};
-pub use provider::{BatchOp, ManagedProvider, SetAttr, batch_write, execute_apply_batch};
+pub use provider::{
+    BatchOp, FilesystemProvider, FrozenLower, LowerNodeMeta, LowerOrigin, ManagedProvider,
+    OverlayProvider, SetAttr, SnapshotLower, batch_write, execute_apply_batch,
+};
 pub use state::{BranchStateSnapshot, ThreeStateTracker};
 pub use traits::{
     BlobStore, BranchMeta, ChangeFeedEntry, ChangeSummary, CommitNode, CommitOutcome,
@@ -46,8 +49,9 @@ pub use types::{
     AtimePolicy, BlobId, BlobState, BranchEpoch, BranchId, CheckpointId, CommitId, ContentRevision,
     DEFAULT_CHUNK_SIZE, Dentry, DurabilityMode, ExtentEntry, FileStat, Generation, HandleId,
     INLINE_THRESHOLD_DEFAULT, INLINE_THRESHOLD_MAX, InodeId, InodeMeta, LocationGeneration,
-    LogicalLineageId, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, NodeKind, OpenFlags, OperationId,
-    PACK_SEGMENT_SIZE_DEFAULT, PACK_SEGMENT_SIZE_MAX, PACK_SEGMENT_SIZE_MIN, PhysicalLocation,
-    PoolCapacityStats, PoolId, PoolReservesConfig, ROOT_INODE_ID, ReaddirCookie, ReaddirPage,
-    ReserveClass, SessionId, SnapshotId, TxgId, VolumeId, WorkspaceId,
+    LogicalLineageId, LowerExtentRef, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, NodeKind,
+    OVERLAY_LOWER_INO_BASE, OpenFlags, OperationId, PACK_SEGMENT_SIZE_DEFAULT,
+    PACK_SEGMENT_SIZE_MAX, PACK_SEGMENT_SIZE_MIN, PhysicalLocation, PoolCapacityStats, PoolId,
+    PoolReservesConfig, ROOT_INODE_ID, ReaddirCookie, ReaddirPage, ReserveClass, SessionId,
+    SnapshotId, TxgId, VolumeId, WorkspaceId,
 };

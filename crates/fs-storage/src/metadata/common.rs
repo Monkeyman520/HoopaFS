@@ -621,7 +621,28 @@ impl MetadataCoreState {
         limit: usize,
     ) -> FsResult<ReaddirPage> {
         let branch = self.branches.get(&branch_id).ok_or(FsError::NotFound)?;
-        let parent_meta = branch.inodes.get(&parent.0).ok_or(FsError::NotFound)?;
+        Self::readdir_trees(&branch.inodes, &branch.dentries, parent, cookie, limit)
+    }
+
+    pub fn readdir_at_commit(
+        &self,
+        commit_id: CommitId,
+        parent: InodeId,
+        cookie: Option<&ReaddirCookie>,
+        limit: usize,
+    ) -> FsResult<ReaddirPage> {
+        let commit = self.commits.get(&commit_id).ok_or(FsError::NotFound)?;
+        Self::readdir_trees(&commit.inodes, &commit.dentries, parent, cookie, limit)
+    }
+
+    fn readdir_trees(
+        inodes: &PersistentBTree<u64, InodeMeta>,
+        dentries: &PersistentBTree<(u64, String), u64>,
+        parent: InodeId,
+        cookie: Option<&ReaddirCookie>,
+        limit: usize,
+    ) -> FsResult<ReaddirPage> {
+        let parent_meta = inodes.get(&parent.0).ok_or(FsError::NotFound)?;
         if parent_meta.kind != NodeKind::Dir {
             return Err(FsError::NotADirectory);
         }
@@ -631,28 +652,26 @@ impl MetadataCoreState {
         let mut next_cookie = None;
         let max_items = if limit == 0 { usize::MAX } else { limit };
 
-        branch
-            .dentries
-            .range_from(&(parent.0, start_name.clone()), |(p, name), target| {
-                if *p != parent.0 {
-                    return false;
+        dentries.range_from(&(parent.0, start_name.clone()), |(p, name), target| {
+            if *p != parent.0 {
+                return false;
+            }
+            if let Some(c) = cookie {
+                if name <= &c.0 {
+                    return true;
                 }
-                if let Some(c) = cookie {
-                    if name <= &c.0 {
-                        return true;
-                    }
-                }
-                if entries.len() < max_items {
-                    entries.push(Dentry {
-                        name: name.clone(),
-                        inode_id: InodeId(*target),
-                    });
-                    true
-                } else {
-                    next_cookie = entries.last().map(|d: &Dentry| ReaddirCookie(d.name.clone()));
-                    false
-                }
-            });
+            }
+            if entries.len() < max_items {
+                entries.push(Dentry {
+                    name: name.clone(),
+                    inode_id: InodeId(*target),
+                });
+                true
+            } else {
+                next_cookie = entries.last().map(|d: &Dentry| ReaddirCookie(d.name.clone()));
+                false
+            }
+        });
 
         Ok(ReaddirPage {
             entries,

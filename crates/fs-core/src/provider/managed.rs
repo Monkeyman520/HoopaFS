@@ -5,9 +5,10 @@ use crate::cache::DirtyBufferManager;
 use crate::error::{FsError, FsResult};
 use crate::io::{HandleFastPath, HandleRegistry, OpenHandle};
 use crate::isolation::{
-    CapabilityRegistry, DualTrackQuota, RequiredCap, Session, Workspace,
+    CapabilityRegistry, DualTrackQuota, Namespace, RequiredCap, Session, Workspace,
 };
 use crate::layout::FileLayoutEngine;
+use crate::provider::FilesystemProvider;
 use crate::provider::batch::{BatchOp, execute_apply_batch};
 use crate::traits::{CommitOutcome, MetaOp, MutationPlan, ReadCheck, SharedMetadataStore};
 use crate::transaction::TxgCoordinator;
@@ -65,6 +66,11 @@ impl ManagedProvider {
         &self.fast_path
     }
 
+    fn authorize(&self, ws: &Workspace, sess: &Session, req: RequiredCap) -> FsResult<()> {
+        Namespace::check_session_workspace(ws, sess)?;
+        self.caps.check(ws.id, sess.id, &ws.capabilities, req)
+    }
+
     fn commit_plan(&self, plan: MutationPlan) -> FsResult<()> {
         match self.txg.commit_txg(plan, vec![])? {
             CommitOutcome::Committed { .. } => Ok(()),
@@ -91,18 +97,15 @@ impl ManagedProvider {
     }
 
     pub fn lookup(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<InodeId> {
-        self.caps
-            .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Read)?;
+        self.authorize(ws, sess, RequiredCap::Read)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
         ws.namespace
             .resolve_inode(self.meta.as_ref(), ws.branch_id, path, true)
     }
 
-    pub fn stat(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<FileStat> {
-        self.caps
-            .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Read)?;
-        let ino = ws
-            .namespace
-            .resolve_inode(self.meta.as_ref(), ws.branch_id, path, true)?;
+    pub fn stat_inode(&self, ws: &Workspace, sess: &Session, ino: InodeId) -> FsResult<FileStat> {
+        self.authorize(ws, sess, RequiredCap::Read)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
         let meta = self
             .meta
             .get_inode(ws.branch_id, ino)?
@@ -112,19 +115,54 @@ impl ManagedProvider {
         Ok(st)
     }
 
+    pub fn stat(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<FileStat> {
+        self.authorize(ws, sess, RequiredCap::Read)?;
+        let ino = ws
+            .namespace
+            .resolve_inode(self.meta.as_ref(), ws.branch_id, path, true)?;
+        self.stat_inode(ws, sess, ino)
+    }
+
     pub fn lstat(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<FileStat> {
-        self.caps
-            .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Read)?;
+        self.authorize(ws, sess, RequiredCap::Read)?;
         let ino = ws
             .namespace
             .resolve_inode(self.meta.as_ref(), ws.branch_id, path, false)?;
-        let meta = self
+        self.stat_inode(ws, sess, ino)
+    }
+
+    pub fn lookup_child(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        parent: InodeId,
+        name: &str,
+    ) -> FsResult<InodeId> {
+        self.authorize(ws, sess, RequiredCap::Read)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
+        self.meta
+            .lookup_dentry(ws.branch_id, parent, name)?
+            .ok_or(FsError::NotFound)
+    }
+
+    pub fn readdir_inode(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        dir_ino: InodeId,
+        cookie: Option<&ReaddirCookie>,
+        limit: usize,
+    ) -> FsResult<ReaddirPage> {
+        self.authorize(ws, sess, RequiredCap::Read)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
+        let dir_meta = self
             .meta
-            .get_inode(ws.branch_id, ino)?
+            .get_inode(ws.branch_id, dir_ino)?
             .ok_or(FsError::NotFound)?;
-        let mut st = FileStat::from(&meta);
-        st.size = self.effective_size(ws, &meta);
-        Ok(st)
+        if dir_meta.kind != NodeKind::Dir {
+            return Err(FsError::NotADirectory);
+        }
+        self.meta.readdir(ws.branch_id, dir_ino, cookie, limit)
     }
 
     pub fn readdir(
@@ -135,29 +173,26 @@ impl ManagedProvider {
         cookie: Option<&ReaddirCookie>,
         limit: usize,
     ) -> FsResult<ReaddirPage> {
-        self.caps
-            .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Read)?;
+        self.authorize(ws, sess, RequiredCap::Read)?;
         let dir_id = ws
             .namespace
             .resolve_inode(self.meta.as_ref(), ws.branch_id, path, true)?;
-        self.meta.readdir(ws.branch_id, dir_id, cookie, limit)
+        self.readdir_inode(ws, sess, dir_id, cookie, limit)
     }
 
-    pub fn mkdir(
+    pub fn mkdir_in_dir(
         &self,
         ws: &Workspace,
         sess: &Session,
-        path: &str,
+        parent: InodeId,
+        name: &str,
         mode: u32,
         now_ns: u64,
     ) -> FsResult<InodeId> {
-        self.caps
-            .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Create)?;
-        let (parent, name) = ws
-            .namespace
-            .resolve_parent(self.meta.as_ref(), ws.branch_id, path)?;
+        self.authorize(ws, sess, RequiredCap::Create)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
         ws.namespace
-            .validate_name(self.meta.as_ref(), ws.branch_id, parent, &name)?;
+            .validate_name(self.meta.as_ref(), ws.branch_id, parent, name)?;
         self.quota.check_and_adjust_logical(ws.id, 0, 1)?;
 
         let epoch = self.current_epoch(ws)?;
@@ -165,13 +200,13 @@ impl ManagedProvider {
         let dir_meta = InodeMeta::new_dir(dir_id, Generation(1), mode, now_ns);
         let checks = vec![
             ReadCheck::BranchEpochMatches(ws.branch_id, epoch),
-            ReadCheck::DentryAbsent(parent, name.clone()),
+            ReadCheck::DentryAbsent(parent, name.to_string()),
         ];
         let ops = vec![
             MetaOp::PutInode(dir_meta),
             MetaOp::PutDentry {
                 parent,
-                name,
+                name: name.to_string(),
                 target: dir_id,
             },
         ];
@@ -192,7 +227,7 @@ impl ManagedProvider {
         Ok(dir_id)
     }
 
-    pub fn create_file(
+    pub fn mkdir(
         &self,
         ws: &Workspace,
         sess: &Session,
@@ -200,13 +235,26 @@ impl ManagedProvider {
         mode: u32,
         now_ns: u64,
     ) -> FsResult<InodeId> {
-        self.caps
-            .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Create)?;
+        self.authorize(ws, sess, RequiredCap::Create)?;
         let (parent, name) = ws
             .namespace
             .resolve_parent(self.meta.as_ref(), ws.branch_id, path)?;
+        self.mkdir_in_dir(ws, sess, parent, &name, mode, now_ns)
+    }
+
+    pub fn create_in_dir(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        parent: InodeId,
+        name: &str,
+        mode: u32,
+        now_ns: u64,
+    ) -> FsResult<InodeId> {
+        self.authorize(ws, sess, RequiredCap::Create)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
         ws.namespace
-            .validate_name(self.meta.as_ref(), ws.branch_id, parent, &name)?;
+            .validate_name(self.meta.as_ref(), ws.branch_id, parent, name)?;
         self.quota.check_and_adjust_logical(ws.id, 0, 1)?;
 
         let epoch = self.current_epoch(ws)?;
@@ -214,13 +262,13 @@ impl ManagedProvider {
         let meta = InodeMeta::new_file(ino, Generation(1), mode, now_ns);
         let checks = vec![
             ReadCheck::BranchEpochMatches(ws.branch_id, epoch),
-            ReadCheck::DentryAbsent(parent, name.clone()),
+            ReadCheck::DentryAbsent(parent, name.to_string()),
         ];
         let ops = vec![
             MetaOp::PutInode(meta),
             MetaOp::PutDentry {
                 parent,
-                name,
+                name: name.to_string(),
                 target: ino,
             },
         ];
@@ -241,21 +289,35 @@ impl ManagedProvider {
         Ok(ino)
     }
 
-    pub fn symlink(
+    pub fn create_file(
         &self,
         ws: &Workspace,
         sess: &Session,
-        link_path: &str,
+        path: &str,
+        mode: u32,
+        now_ns: u64,
+    ) -> FsResult<InodeId> {
+        self.authorize(ws, sess, RequiredCap::Create)?;
+        let (parent, name) = ws
+            .namespace
+            .resolve_parent(self.meta.as_ref(), ws.branch_id, path)?;
+        self.create_in_dir(ws, sess, parent, &name, mode, now_ns)
+    }
+
+    pub fn symlink_in_dir(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        parent: InodeId,
+        name: &str,
         target: &str,
         now_ns: u64,
     ) -> FsResult<InodeId> {
-        self.caps
-            .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Create)?;
-        let (parent, name) =
-            ws.namespace
-                .resolve_parent(self.meta.as_ref(), ws.branch_id, link_path)?;
+        self.authorize(ws, sess, RequiredCap::Create)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
+        ws.namespace.validate_symlink_target(target)?;
         ws.namespace
-            .validate_name(self.meta.as_ref(), ws.branch_id, parent, &name)?;
+            .validate_name(self.meta.as_ref(), ws.branch_id, parent, name)?;
         let target_len = target.len() as i64;
         self.quota.check_and_adjust_logical(ws.id, target_len, 1)?;
 
@@ -264,13 +326,13 @@ impl ManagedProvider {
         let meta = InodeMeta::new_symlink(ino, Generation(1), target.to_string(), now_ns);
         let checks = vec![
             ReadCheck::BranchEpochMatches(ws.branch_id, epoch),
-            ReadCheck::DentryAbsent(parent, name.clone()),
+            ReadCheck::DentryAbsent(parent, name.to_string()),
         ];
         let ops = vec![
             MetaOp::PutInode(meta),
             MetaOp::PutDentry {
                 parent,
-                name,
+                name: name.to_string(),
                 target: ino,
             },
         ];
@@ -291,12 +353,29 @@ impl ManagedProvider {
         Ok(ino)
     }
 
-    pub fn readlink(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<String> {
-        self.caps
-            .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Read)?;
-        let ino = ws
-            .namespace
-            .resolve_inode(self.meta.as_ref(), ws.branch_id, path, false)?;
+    pub fn symlink(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        link_path: &str,
+        target: &str,
+        now_ns: u64,
+    ) -> FsResult<InodeId> {
+        self.authorize(ws, sess, RequiredCap::Create)?;
+        let (parent, name) =
+            ws.namespace
+                .resolve_parent(self.meta.as_ref(), ws.branch_id, link_path)?;
+        self.symlink_in_dir(ws, sess, parent, &name, target, now_ns)
+    }
+
+    pub fn readlink_inode(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        ino: InodeId,
+    ) -> FsResult<String> {
+        self.authorize(ws, sess, RequiredCap::Read)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
         let meta = self
             .meta
             .get_inode(ws.branch_id, ino)?
@@ -306,6 +385,14 @@ impl ManagedProvider {
         }
         meta.symlink_target
             .ok_or_else(|| FsError::CorruptionDetected("symlink missing target".into()))
+    }
+
+    pub fn readlink(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<String> {
+        self.authorize(ws, sess, RequiredCap::Read)?;
+        let ino = ws
+            .namespace
+            .resolve_inode(self.meta.as_ref(), ws.branch_id, path, false)?;
+        self.readlink_inode(ws, sess, ino)
     }
 
     /// FS-009 (Hardlink) is deferred to P1; P0 explicitly returns `ENOTSUP` (`nlink = 1`).
@@ -319,15 +406,18 @@ impl ManagedProvider {
         Err(FsError::NotSupported)
     }
 
-    pub fn unlink(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<()> {
-        self.caps
-            .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Delete)?;
-        let (parent, name) = ws
-            .namespace
-            .resolve_parent(self.meta.as_ref(), ws.branch_id, path)?;
+    pub fn unlink_in_dir(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        parent: InodeId,
+        name: &str,
+    ) -> FsResult<()> {
+        self.authorize(ws, sess, RequiredCap::Delete)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
         let target = self
             .meta
-            .lookup_dentry(ws.branch_id, parent, &name)?
+            .lookup_dentry(ws.branch_id, parent, name)?
             .ok_or(FsError::NotFound)?;
         let meta = self
             .meta
@@ -345,9 +435,12 @@ impl ManagedProvider {
 
         let checks = vec![
             ReadCheck::BranchEpochMatches(ws.branch_id, epoch),
-            ReadCheck::DentryExists(parent, name.clone(), target),
+            ReadCheck::DentryExists(parent, name.to_string(), target),
         ];
-        let mut ops = vec![MetaOp::DeleteDentry { parent, name }];
+        let mut ops = vec![MetaOp::DeleteDentry {
+            parent,
+            name: name.to_string(),
+        }];
         if !keep_open {
             let _ = self.dirty.take_inode(ws.branch_id, target);
             ops.push(MetaOp::DeleteInode(target));
@@ -373,15 +466,26 @@ impl ManagedProvider {
         Ok(())
     }
 
-    pub fn rmdir(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<()> {
-        self.caps
-            .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Delete)?;
+    pub fn unlink(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<()> {
+        self.authorize(ws, sess, RequiredCap::Delete)?;
         let (parent, name) = ws
             .namespace
             .resolve_parent(self.meta.as_ref(), ws.branch_id, path)?;
+        self.unlink_in_dir(ws, sess, parent, &name)
+    }
+
+    pub fn rmdir_in_dir(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        parent: InodeId,
+        name: &str,
+    ) -> FsResult<()> {
+        self.authorize(ws, sess, RequiredCap::Delete)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
         let target = self
             .meta
-            .lookup_dentry(ws.branch_id, parent, &name)?
+            .lookup_dentry(ws.branch_id, parent, name)?
             .ok_or(FsError::NotFound)?;
         let meta = self
             .meta
@@ -393,11 +497,14 @@ impl ManagedProvider {
         let epoch = self.current_epoch(ws)?;
         let checks = vec![
             ReadCheck::BranchEpochMatches(ws.branch_id, epoch),
-            ReadCheck::DentryExists(parent, name.clone(), target),
+            ReadCheck::DentryExists(parent, name.to_string(), target),
             ReadCheck::DirEmpty(target),
         ];
         let ops = vec![
-            MetaOp::DeleteDentry { parent, name },
+            MetaOp::DeleteDentry {
+                parent,
+                name: name.to_string(),
+            },
             MetaOp::DeleteInode(target),
         ];
         let digest = MutationPlan::compute_digest(ws.branch_id, epoch, &checks, &ops);
@@ -414,30 +521,34 @@ impl ManagedProvider {
         Ok(())
     }
 
-    pub fn rename(
+    pub fn rmdir(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<()> {
+        self.authorize(ws, sess, RequiredCap::Delete)?;
+        let (parent, name) = ws
+            .namespace
+            .resolve_parent(self.meta.as_ref(), ws.branch_id, path)?;
+        self.rmdir_in_dir(ws, sess, parent, &name)
+    }
+
+    pub fn rename_in_dir(
         &self,
         ws: &Workspace,
         sess: &Session,
-        src_path: &str,
-        dst_path: &str,
+        src_parent: InodeId,
+        src_name: &str,
+        dst_parent: InodeId,
+        dst_name: &str,
     ) -> FsResult<()> {
-        self.caps
-            .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Write)?;
-        let (src_parent, src_name) =
-            ws.namespace
-                .resolve_parent(self.meta.as_ref(), ws.branch_id, src_path)?;
-        let (dst_parent, dst_name) =
-            ws.namespace
-                .resolve_parent(self.meta.as_ref(), ws.branch_id, dst_path)?;
+        self.authorize(ws, sess, RequiredCap::Write)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
         let src_ino = self
             .meta
-            .lookup_dentry(ws.branch_id, src_parent, &src_name)?
+            .lookup_dentry(ws.branch_id, src_parent, src_name)?
             .ok_or(FsError::NotFound)?;
         if src_parent == dst_parent && src_name == dst_name {
             return Ok(());
         }
         ws.namespace
-            .validate_name(self.meta.as_ref(), ws.branch_id, dst_parent, &dst_name)?;
+            .validate_name(self.meta.as_ref(), ws.branch_id, dst_parent, dst_name)?;
 
         let src_meta = self
             .meta
@@ -447,7 +558,7 @@ impl ManagedProvider {
 
         let mut checks = vec![
             ReadCheck::BranchEpochMatches(ws.branch_id, epoch),
-            ReadCheck::DentryExists(src_parent, src_name.clone(), src_ino),
+            ReadCheck::DentryExists(src_parent, src_name.to_string(), src_ino),
         ];
         if src_meta.kind == NodeKind::Dir {
             checks.push(ReadCheck::RenameNoCycle {
@@ -459,11 +570,11 @@ impl ManagedProvider {
         let mut ops = vec![
             MetaOp::DeleteDentry {
                 parent: src_parent,
-                name: src_name,
+                name: src_name.to_string(),
             },
             MetaOp::PutDentry {
                 parent: dst_parent,
-                name: dst_name.clone(),
+                name: dst_name.to_string(),
                 target: src_ino,
             },
         ];
@@ -472,7 +583,7 @@ impl ManagedProvider {
         let mut freed_inodes = 0i64;
         if let Some(dst_ino) = self
             .meta
-            .lookup_dentry(ws.branch_id, dst_parent, &dst_name)?
+            .lookup_dentry(ws.branch_id, dst_parent, dst_name)?
         {
             if dst_ino == src_ino {
                 return Ok(());
@@ -487,7 +598,11 @@ impl ManagedProvider {
             if src_meta.kind != NodeKind::Dir && dst_meta.kind == NodeKind::Dir {
                 return Err(FsError::IsADirectory);
             }
-            checks.push(ReadCheck::DentryExists(dst_parent, dst_name, dst_ino));
+            checks.push(ReadCheck::DentryExists(
+                dst_parent,
+                dst_name.to_string(),
+                dst_ino,
+            ));
             if dst_meta.kind == NodeKind::Dir {
                 checks.push(ReadCheck::DirEmpty(dst_ino));
             }
@@ -504,7 +619,7 @@ impl ManagedProvider {
             freed_bytes = self.effective_size(ws, &dst_meta);
             freed_inodes = 1;
         } else {
-            checks.push(ReadCheck::DentryAbsent(dst_parent, dst_name));
+            checks.push(ReadCheck::DentryAbsent(dst_parent, dst_name.to_string()));
         }
 
         let digest = MutationPlan::compute_digest(ws.branch_id, epoch, &checks, &ops);
@@ -525,6 +640,106 @@ impl ManagedProvider {
         Ok(())
     }
 
+    pub fn rename(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        src_path: &str,
+        dst_path: &str,
+    ) -> FsResult<()> {
+        self.authorize(ws, sess, RequiredCap::Write)?;
+        let (src_parent, src_name) =
+            ws.namespace
+                .resolve_parent(self.meta.as_ref(), ws.branch_id, src_path)?;
+        let (dst_parent, dst_name) =
+            ws.namespace
+                .resolve_parent(self.meta.as_ref(), ws.branch_id, dst_path)?;
+        self.rename_in_dir(ws, sess, src_parent, &src_name, dst_parent, &dst_name)
+    }
+
+    pub fn setattr_inode(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        ino: InodeId,
+        attr: SetAttr,
+        size: Option<u64>,
+        now_ns: u64,
+    ) -> FsResult<FileStat> {
+        self.authorize(ws, sess, RequiredCap::Write)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
+        let epoch = self.current_epoch(ws)?;
+        if let Some(new_size) = size {
+            let meta = self
+                .meta
+                .get_inode(ws.branch_id, ino)?
+                .ok_or(FsError::NotFound)?;
+            if meta.kind != NodeKind::File {
+                return Err(FsError::IsADirectory);
+            }
+            let prev_size = self.effective_size(ws, &meta);
+            let delta = new_size as i64 - prev_size as i64;
+            if delta > 0 {
+                self.quota.check_and_adjust_logical(ws.id, delta, 0)?;
+            }
+            self.dirty
+                .truncate_dirty(ws.branch_id, epoch, ws.id, ino, new_size);
+            if delta < 0 {
+                let _ = self.quota.check_and_adjust_logical(ws.id, delta, 0);
+            }
+            self.fast_path
+                .flush_inode(ws.branch_id, epoch, ws.id, ino, false, now_ns)?;
+        }
+
+        let mut meta = self
+            .meta
+            .get_inode(ws.branch_id, ino)?
+            .ok_or(FsError::NotFound)?;
+        let has_attr_change = attr.mode.is_some()
+            || attr.uid.is_some()
+            || attr.gid.is_some()
+            || attr.atime_ns.is_some()
+            || attr.mtime_ns.is_some();
+        if has_attr_change {
+            if let Some(m) = attr.mode {
+                meta.mode = m;
+            }
+            if let Some(u) = attr.uid {
+                meta.uid = u;
+            }
+            if let Some(g) = attr.gid {
+                meta.gid = g;
+            }
+            if let Some(a) = attr.atime_ns {
+                meta.atime_ns = a;
+            }
+            if let Some(m) = attr.mtime_ns {
+                meta.mtime_ns = m;
+            }
+            meta.ctime_ns = now_ns;
+            meta.attr_rev += 1;
+
+            let checks = vec![
+                ReadCheck::BranchEpochMatches(ws.branch_id, epoch),
+                ReadCheck::InodeExists(ino, Some(meta.gen)),
+            ];
+            let ops = vec![MetaOp::PutInode(meta.clone())];
+            let digest = MutationPlan::compute_digest(ws.branch_id, epoch, &checks, &ops);
+            self.commit_plan(MutationPlan {
+                op_id: self.txg.next_op_id(),
+                payload_digest: digest,
+                branch_id: ws.branch_id,
+                expected_epoch: epoch,
+                durability: self.txg.default_durability(),
+                checks,
+                ops,
+            })?;
+        }
+        let mut st = FileStat::from(&meta);
+        st.size = self.effective_size(ws, &meta);
+        Ok(st)
+    }
+
     pub fn truncate(
         &self,
         ws: &Workspace,
@@ -533,31 +748,11 @@ impl ManagedProvider {
         new_size: u64,
         now_ns: u64,
     ) -> FsResult<()> {
-        self.caps
-            .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Write)?;
+        self.authorize(ws, sess, RequiredCap::Write)?;
         let ino = ws
             .namespace
             .resolve_inode(self.meta.as_ref(), ws.branch_id, path, true)?;
-        let meta = self
-            .meta
-            .get_inode(ws.branch_id, ino)?
-            .ok_or(FsError::NotFound)?;
-        if meta.kind != NodeKind::File {
-            return Err(FsError::IsADirectory);
-        }
-        let prev_size = self.effective_size(ws, &meta);
-        let delta = new_size as i64 - prev_size as i64;
-        if delta > 0 {
-            self.quota.check_and_adjust_logical(ws.id, delta, 0)?;
-        }
-        let epoch = self.current_epoch(ws)?;
-        self.dirty
-            .truncate_dirty(ws.branch_id, epoch, ws.id, ino, new_size);
-        if delta < 0 {
-            let _ = self.quota.check_and_adjust_logical(ws.id, delta, 0);
-        }
-        self.fast_path
-            .flush_inode(ws.branch_id, epoch, ws.id, ino, false, now_ns)?;
+        let _ = self.setattr_inode(ws, sess, ino, SetAttr::default(), Some(new_size), now_ns)?;
         Ok(())
     }
 
@@ -569,62 +764,22 @@ impl ManagedProvider {
         attr: SetAttr,
         now_ns: u64,
     ) -> FsResult<FileStat> {
-        self.caps
-            .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Write)?;
+        self.authorize(ws, sess, RequiredCap::Write)?;
         let ino = ws
             .namespace
             .resolve_inode(self.meta.as_ref(), ws.branch_id, path, true)?;
-        let mut meta = self
-            .meta
-            .get_inode(ws.branch_id, ino)?
-            .ok_or(FsError::NotFound)?;
-        if let Some(m) = attr.mode {
-            meta.mode = m;
-        }
-        if let Some(u) = attr.uid {
-            meta.uid = u;
-        }
-        if let Some(g) = attr.gid {
-            meta.gid = g;
-        }
-        if let Some(a) = attr.atime_ns {
-            meta.atime_ns = a;
-        }
-        if let Some(m) = attr.mtime_ns {
-            meta.mtime_ns = m;
-        }
-        meta.ctime_ns = now_ns;
-        meta.attr_rev += 1;
-
-        let epoch = self.current_epoch(ws)?;
-        let checks = vec![
-            ReadCheck::BranchEpochMatches(ws.branch_id, epoch),
-            ReadCheck::InodeExists(ino, Some(meta.gen)),
-        ];
-        let st = FileStat::from(&meta);
-        let ops = vec![MetaOp::PutInode(meta)];
-        let digest = MutationPlan::compute_digest(ws.branch_id, epoch, &checks, &ops);
-        self.commit_plan(MutationPlan {
-            op_id: self.txg.next_op_id(),
-            payload_digest: digest,
-            branch_id: ws.branch_id,
-            expected_epoch: epoch,
-            durability: self.txg.default_durability(),
-            checks,
-            ops,
-        })?;
-        Ok(st)
+        self.setattr_inode(ws, sess, ino, attr, None, now_ns)
     }
 
-    pub fn open(
+    pub fn open_inode(
         &self,
         ws: &Workspace,
         sess: &Session,
-        path: &str,
+        ino: InodeId,
         flags: OpenFlags,
-        mode: u32,
         now_ns: u64,
     ) -> FsResult<OpenHandle> {
+        Namespace::check_session_workspace(ws, sess)?;
         if flags.read {
             self.caps
                 .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Read)?;
@@ -633,21 +788,7 @@ impl ManagedProvider {
             self.caps
                 .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Write)?;
         }
-
-        let resolved = ws
-            .namespace
-            .resolve_inode(self.meta.as_ref(), ws.branch_id, path, true);
-        let ino = match resolved {
-            Ok(id) => {
-                if flags.create && flags.exclusive {
-                    return Err(FsError::AlreadyExists);
-                }
-                id
-            }
-            Err(FsError::NotFound) if flags.create => self.create_file(ws, sess, path, mode, now_ns)?,
-            Err(e) => return Err(e),
-        };
-
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
         let meta = self
             .meta
             .get_inode(ws.branch_id, ino)?
@@ -680,8 +821,52 @@ impl ManagedProvider {
         ))
     }
 
-    pub fn close(&self, handle_id: HandleId, now_ns: u64) -> FsResult<()> {
-        let h = self.handles.get(handle_id)?;
+    pub fn open(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        path: &str,
+        flags: OpenFlags,
+        mode: u32,
+        now_ns: u64,
+    ) -> FsResult<OpenHandle> {
+        Namespace::check_session_workspace(ws, sess)?;
+        if flags.read {
+            self.caps
+                .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Read)?;
+        }
+        if flags.write || flags.truncate {
+            self.caps
+                .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Write)?;
+        }
+
+        let resolved = ws
+            .namespace
+            .resolve_inode(self.meta.as_ref(), ws.branch_id, path, true);
+        let ino = match resolved {
+            Ok(id) => {
+                if flags.create && flags.exclusive {
+                    return Err(FsError::AlreadyExists);
+                }
+                id
+            }
+            Err(FsError::NotFound) if flags.create => self.create_file(ws, sess, path, mode, now_ns)?,
+            Err(e) => return Err(e),
+        };
+
+        self.open_inode(ws, sess, ino, flags, now_ns)
+    }
+
+    fn close_inner(
+        &self,
+        handle_id: HandleId,
+        scope: Option<(WorkspaceId, SessionId)>,
+        now_ns: u64,
+    ) -> FsResult<()> {
+        let h = match scope {
+            Some((ws_id, sess_id)) => self.handles.get_for_session(handle_id, ws_id, sess_id)?,
+            None => self.handles.get(handle_id)?,
+        };
         let branch = self.meta.get_branch(h.branch_id)?;
         if let Some(b) = branch {
             if b.epoch == h.branch_epoch && h.flags.write {
@@ -695,22 +880,42 @@ impl ManagedProvider {
                 );
             }
         }
-        let (closed, cleanup_unlinked) = self.handles.close(handle_id)?;
+        let (closed, cleanup_unlinked) = match scope {
+            Some((ws_id, sess_id)) => self.handles.close_for_session(handle_id, ws_id, sess_id)?,
+            None => self.handles.close(handle_id)?,
+        };
         if cleanup_unlinked {
             self.fast_path.cleanup_open_unlinked(&closed)?;
         }
         Ok(())
     }
 
-    pub fn fsync_dir(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<()> {
-        self.caps
-            .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Read)?;
-        let ino = ws
-            .namespace
-            .resolve_inode(self.meta.as_ref(), ws.branch_id, path, true)?;
+    pub fn close(&self, handle_id: HandleId, now_ns: u64) -> FsResult<()> {
+        self.close_inner(handle_id, None, now_ns)
+    }
+
+    pub fn close_scoped(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        handle_id: HandleId,
+        now_ns: u64,
+    ) -> FsResult<()> {
+        Namespace::check_session_workspace(ws, sess)?;
+        self.close_inner(handle_id, Some((ws.id, sess.id)), now_ns)
+    }
+
+    pub fn fsync_dir_inode(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        dir_ino: InodeId,
+    ) -> FsResult<()> {
+        self.authorize(ws, sess, RequiredCap::Read)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
         let meta = self
             .meta
-            .get_inode(ws.branch_id, ino)?
+            .get_inode(ws.branch_id, dir_ino)?
             .ok_or(FsError::NotFound)?;
         if meta.kind != NodeKind::Dir {
             return Err(FsError::NotADirectory);
@@ -721,11 +926,21 @@ impl ManagedProvider {
         Ok(())
     }
 
+    pub fn fsync_dir(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<()> {
+        self.authorize(ws, sess, RequiredCap::Read)?;
+        let ino = ws
+            .namespace
+            .resolve_inode(self.meta.as_ref(), ws.branch_id, path, true)?;
+        self.fsync_dir_inode(ws, sess, ino)
+    }
+
     pub fn read_file(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<Bytes> {
         let h = self.open(ws, sess, path, OpenFlags::read_only(), 0o644, 0)?;
-        let st = self.fast_path.stat(h.id)?;
-        let data = self.fast_path.read_at(h.id, 0, st.size as usize);
-        let _ = self.close(h.id, 0);
+        let st = self.fast_path.stat_scoped(ws.id, sess.id, h.id)?;
+        let data = self
+            .fast_path
+            .read_at_scoped(ws.id, sess.id, h.id, 0, st.size as usize);
+        let _ = self.close_scoped(ws, sess, h.id, 0);
         data
     }
 
@@ -740,13 +955,15 @@ impl ManagedProvider {
         let mut flags = OpenFlags::read_write();
         flags.truncate = true;
         let h = self.open(ws, sess, path, flags, 0o644, now_ns)?;
-        let wr = self.fast_path.write_at(h.id, 0, data);
+        let wr = self
+            .fast_path
+            .write_at_scoped(ws.id, sess.id, h.id, 0, data);
         let fl = if wr.is_ok() {
-            self.fast_path.flush(h.id, now_ns)
+            self.fast_path.flush_scoped(ws.id, sess.id, h.id, now_ns)
         } else {
             Ok(())
         };
-        let cl = self.close(h.id, now_ns);
+        let cl = self.close_scoped(ws, sess, h.id, now_ns);
         wr?;
         fl?;
         cl
@@ -759,6 +976,8 @@ impl ManagedProvider {
         ops: Vec<BatchOp>,
         now_ns: u64,
     ) -> FsResult<()> {
+        Namespace::check_session_workspace(ws, sess)?;
+        let _permit = self.quota.acquire_workspace_op_permit(ws.id)?;
         execute_apply_batch(
             &self.meta,
             &self.txg,
@@ -771,5 +990,268 @@ impl ManagedProvider {
             ops,
             now_ns,
         )
+    }
+}
+
+use crate::types::{SessionId, WorkspaceId};
+
+impl FilesystemProvider for ManagedProvider {
+    fn fast_path(&self) -> &Arc<HandleFastPath> {
+        self.fast_path()
+    }
+    fn lookup(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<InodeId> {
+        self.lookup(ws, sess, path)
+    }
+    fn stat(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<FileStat> {
+        self.stat(ws, sess, path)
+    }
+    fn lstat(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<FileStat> {
+        self.lstat(ws, sess, path)
+    }
+    fn readdir(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        path: &str,
+        cookie: Option<&ReaddirCookie>,
+        limit: usize,
+    ) -> FsResult<ReaddirPage> {
+        self.readdir(ws, sess, path, cookie, limit)
+    }
+    fn mkdir(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        path: &str,
+        mode: u32,
+        now_ns: u64,
+    ) -> FsResult<InodeId> {
+        self.mkdir(ws, sess, path, mode, now_ns)
+    }
+    fn create_file(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        path: &str,
+        mode: u32,
+        now_ns: u64,
+    ) -> FsResult<InodeId> {
+        self.create_file(ws, sess, path, mode, now_ns)
+    }
+    fn symlink(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        link_path: &str,
+        target: &str,
+        now_ns: u64,
+    ) -> FsResult<InodeId> {
+        self.symlink(ws, sess, link_path, target, now_ns)
+    }
+    fn readlink(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<String> {
+        self.readlink(ws, sess, path)
+    }
+    fn link(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        existing_path: &str,
+        new_path: &str,
+    ) -> FsResult<()> {
+        self.link(ws, sess, existing_path, new_path)
+    }
+    fn unlink(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<()> {
+        self.unlink(ws, sess, path)
+    }
+    fn rmdir(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<()> {
+        self.rmdir(ws, sess, path)
+    }
+    fn rename(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        src_path: &str,
+        dst_path: &str,
+    ) -> FsResult<()> {
+        self.rename(ws, sess, src_path, dst_path)
+    }
+    fn truncate(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        path: &str,
+        new_size: u64,
+        now_ns: u64,
+    ) -> FsResult<()> {
+        self.truncate(ws, sess, path, new_size, now_ns)
+    }
+    fn set_attr(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        path: &str,
+        attr: SetAttr,
+        now_ns: u64,
+    ) -> FsResult<FileStat> {
+        self.set_attr(ws, sess, path, attr, now_ns)
+    }
+    fn open(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        path: &str,
+        flags: OpenFlags,
+        mode: u32,
+        now_ns: u64,
+    ) -> FsResult<OpenHandle> {
+        self.open(ws, sess, path, flags, mode, now_ns)
+    }
+    fn close(&self, handle_id: HandleId, now_ns: u64) -> FsResult<()> {
+        self.close(handle_id, now_ns)
+    }
+    fn close_scoped(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        handle_id: HandleId,
+        now_ns: u64,
+    ) -> FsResult<()> {
+        self.close_scoped(ws, sess, handle_id, now_ns)
+    }
+    fn fsync_dir(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<()> {
+        self.fsync_dir(ws, sess, path)
+    }
+    fn read_file(&self, ws: &Workspace, sess: &Session, path: &str) -> FsResult<Bytes> {
+        self.read_file(ws, sess, path)
+    }
+    fn write_file(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        path: &str,
+        data: &[u8],
+        now_ns: u64,
+    ) -> FsResult<()> {
+        self.write_file(ws, sess, path, data, now_ns)
+    }
+    fn apply_batch(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        ops: Vec<BatchOp>,
+        now_ns: u64,
+    ) -> FsResult<()> {
+        self.apply_batch(ws, sess, ops, now_ns)
+    }
+    fn stat_inode(&self, ws: &Workspace, sess: &Session, ino: InodeId) -> FsResult<FileStat> {
+        self.stat_inode(ws, sess, ino)
+    }
+    fn lookup_child(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        parent: InodeId,
+        name: &str,
+    ) -> FsResult<InodeId> {
+        self.lookup_child(ws, sess, parent, name)
+    }
+    fn readdir_inode(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        dir_ino: InodeId,
+        cookie: Option<&ReaddirCookie>,
+        limit: usize,
+    ) -> FsResult<ReaddirPage> {
+        self.readdir_inode(ws, sess, dir_ino, cookie, limit)
+    }
+    fn mkdir_in_dir(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        parent: InodeId,
+        name: &str,
+        mode: u32,
+        now_ns: u64,
+    ) -> FsResult<InodeId> {
+        self.mkdir_in_dir(ws, sess, parent, name, mode, now_ns)
+    }
+    fn create_in_dir(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        parent: InodeId,
+        name: &str,
+        mode: u32,
+        now_ns: u64,
+    ) -> FsResult<InodeId> {
+        self.create_in_dir(ws, sess, parent, name, mode, now_ns)
+    }
+    fn symlink_in_dir(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        parent: InodeId,
+        name: &str,
+        target: &str,
+        now_ns: u64,
+    ) -> FsResult<InodeId> {
+        self.symlink_in_dir(ws, sess, parent, name, target, now_ns)
+    }
+    fn readlink_inode(&self, ws: &Workspace, sess: &Session, ino: InodeId) -> FsResult<String> {
+        self.readlink_inode(ws, sess, ino)
+    }
+    fn unlink_in_dir(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        parent: InodeId,
+        name: &str,
+    ) -> FsResult<()> {
+        self.unlink_in_dir(ws, sess, parent, name)
+    }
+    fn rmdir_in_dir(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        parent: InodeId,
+        name: &str,
+    ) -> FsResult<()> {
+        self.rmdir_in_dir(ws, sess, parent, name)
+    }
+    fn rename_in_dir(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        src_parent: InodeId,
+        src_name: &str,
+        dst_parent: InodeId,
+        dst_name: &str,
+    ) -> FsResult<()> {
+        self.rename_in_dir(ws, sess, src_parent, src_name, dst_parent, dst_name)
+    }
+    fn setattr_inode(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        ino: InodeId,
+        attr: SetAttr,
+        size: Option<u64>,
+        now_ns: u64,
+    ) -> FsResult<FileStat> {
+        self.setattr_inode(ws, sess, ino, attr, size, now_ns)
+    }
+    fn open_inode(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        ino: InodeId,
+        flags: OpenFlags,
+        now_ns: u64,
+    ) -> FsResult<OpenHandle> {
+        self.open_inode(ws, sess, ino, flags, now_ns)
+    }
+    fn fsync_dir_inode(&self, ws: &Workspace, sess: &Session, dir_ino: InodeId) -> FsResult<()> {
+        self.fsync_dir_inode(ws, sess, dir_ino)
     }
 }

@@ -1,5 +1,5 @@
 use bytes::{Bytes, BytesMut};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,12 +7,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::cache::DirtyBufferManager;
 use crate::error::{FsError, FsResult};
 use crate::isolation::{CapabilityRegistry, CapabilitySet, DualTrackQuota, RequiredCap};
-use crate::layout::FileLayoutEngine;
+use crate::layout::{FileLayoutEngine, OverlayCopyUpMode};
+use crate::provider::lower::FrozenLower;
 use crate::traits::{CommitOutcome, MetaOp, MutationPlan, ReadCheck, SharedMetadataStore};
 use crate::transaction::TxgCoordinator;
 use crate::types::{
-    BranchEpoch, BranchId, DurabilityMode, FileStat, Generation, HandleId, InodeId, NodeKind,
-    OpenFlags, SessionId, WorkspaceId,
+    BranchEpoch, BranchId, ContentRevision, DurabilityMode, FileStat, Generation, HandleId,
+    InodeId, InodeMeta, LowerExtentRef, NodeKind, OVERLAY_LOWER_INO_BASE, OpenFlags,
+    ROOT_INODE_ID, SessionId, WorkspaceId,
 };
 
 #[derive(Debug, Clone)]
@@ -87,6 +89,23 @@ impl HandleRegistry {
             .ok_or(FsError::NotFound)
     }
 
+    /// Retrieves an open handle while verifying strict `(WorkspaceId, SessionId)` ownership (`INV-011`, `INV-021`).
+    pub fn get_for_session(
+        &self,
+        id: HandleId,
+        ws_id: WorkspaceId,
+        sess_id: SessionId,
+    ) -> FsResult<OpenHandle> {
+        let h = self.get(id)?;
+        if h.workspace_id != ws_id || h.session_id != sess_id {
+            return Err(FsError::PermissionDenied(format!(
+                "handle {:?} belongs to ({:?}, {:?}), not ({:?}, {:?})",
+                id, h.workspace_id, h.session_id, ws_id, sess_id
+            )));
+        }
+        Ok(h)
+    }
+
     pub fn has_open_handles(&self, branch_id: BranchId, inode_id: InodeId) -> bool {
         self.inner
             .lock()
@@ -102,7 +121,33 @@ impl HandleRegistry {
     }
 
     pub fn close(&self, id: HandleId) -> FsResult<(OpenHandle, bool)> {
+        self.close_internal(id, None)
+    }
+
+    pub fn close_for_session(
+        &self,
+        id: HandleId,
+        ws_id: WorkspaceId,
+        sess_id: SessionId,
+    ) -> FsResult<(OpenHandle, bool)> {
+        self.close_internal(id, Some((ws_id, sess_id)))
+    }
+
+    fn close_internal(
+        &self,
+        id: HandleId,
+        scope: Option<(WorkspaceId, SessionId)>,
+    ) -> FsResult<(OpenHandle, bool)> {
         let mut g = self.inner.lock();
+        if let Some((ws_id, sess_id)) = scope {
+            let existing = g.handles.get(&id).ok_or(FsError::NotFound)?;
+            if existing.workspace_id != ws_id || existing.session_id != sess_id {
+                return Err(FsError::PermissionDenied(format!(
+                    "handle {:?} does not belong to ({:?}, {:?})",
+                    id, ws_id, sess_id
+                )));
+            }
+        }
         let h = g.handles.remove(&id).ok_or(FsError::NotFound)?;
         let key = (h.branch_id, h.inode_id);
         let mut should_cleanup_unlinked = false;
@@ -144,6 +189,7 @@ pub struct HandleFastPath {
     caps: Arc<CapabilityRegistry>,
     quota: Arc<DualTrackQuota>,
     handles: Arc<HandleRegistry>,
+    branch_lowers: RwLock<HashMap<BranchId, (Arc<dyn FrozenLower>, OverlayCopyUpMode)>>,
 }
 
 impl HandleFastPath {
@@ -164,11 +210,104 @@ impl HandleFastPath {
             caps,
             quota,
             handles,
+            branch_lowers: RwLock::new(HashMap::new()),
         }
     }
 
+    pub fn register_branch_lower(
+        &self,
+        branch_id: BranchId,
+        lower: Arc<dyn FrozenLower>,
+        copy_up_mode: OverlayCopyUpMode,
+    ) {
+        self.branch_lowers
+            .write()
+            .insert(branch_id, (lower, copy_up_mode));
+    }
+
+    pub fn unregister_branch_lower(&self, branch_id: BranchId) {
+        self.branch_lowers.write().remove(&branch_id);
+    }
+
+    fn get_branch_lower(
+        &self,
+        branch_id: BranchId,
+    ) -> Option<(Arc<dyn FrozenLower>, OverlayCopyUpMode)> {
+        self.branch_lowers.read().get(&branch_id).cloned()
+    }
+
+    fn resolve_meta_with_lower(
+        &self,
+        branch_id: BranchId,
+        inode_id: InodeId,
+    ) -> FsResult<(InodeMeta, Option<(Arc<dyn FrozenLower>, OverlayCopyUpMode)>)> {
+        let lower_entry = self.get_branch_lower(branch_id);
+        if let Some(m) = self.meta.get_inode(branch_id, inode_id)? {
+            if m.overlay_whiteout {
+                return Err(FsError::NotFound);
+            }
+            return Ok((m, lower_entry));
+        }
+        if let Some((ref lower, _)) = lower_entry {
+            let lower_ino = if inode_id == ROOT_INODE_ID {
+                Some(lower.root_inode())
+            } else if (inode_id.0 & OVERLAY_LOWER_INO_BASE) != 0 {
+                Some(InodeId(inode_id.0 & !OVERLAY_LOWER_INO_BASE))
+            } else {
+                None
+            };
+            if let Some(l_ino) = lower_ino {
+                let lmeta = lower.stat(l_ino)?;
+                let mut m = InodeMeta {
+                    id: inode_id,
+                    gen: Generation(1),
+                    kind: lmeta.kind,
+                    mode: lmeta.mode,
+                    uid: lmeta.uid,
+                    gid: lmeta.gid,
+                    size: lmeta.size,
+                    nlink: 1,
+                    content_rev: ContentRevision(1),
+                    attr_rev: 1,
+                    atime_ns: lmeta.atime_ns,
+                    mtime_ns: lmeta.mtime_ns,
+                    ctime_ns: lmeta.ctime_ns,
+                    inline_data: None,
+                    extents: Vec::new(),
+                    symlink_target: lmeta.symlink_target,
+                    lower_extents: Vec::new(),
+                    overlay_whiteout: false,
+                    overlay_opaque: false,
+                    overlay_lower_ino: Some(l_ino),
+                };
+                if lmeta.kind == NodeKind::File && lmeta.size > 0 {
+                    m.lower_extents.push(LowerExtentRef {
+                        logical_offset: 0,
+                        lower_inode: l_ino,
+                        lower_offset: 0,
+                        len: lmeta.size,
+                    });
+                }
+                return Ok((m, lower_entry));
+            }
+        }
+        Err(FsError::NotFound)
+    }
+
     fn validate_handle(&self, handle_id: HandleId, req: RequiredCap) -> FsResult<OpenHandle> {
-        let h = self.handles.get(handle_id)?;
+        self.validate_handle_inner(handle_id, None, req)
+    }
+
+    fn validate_handle_inner(
+        &self,
+        handle_id: HandleId,
+        scope: Option<(WorkspaceId, SessionId)>,
+        req: RequiredCap,
+    ) -> FsResult<OpenHandle> {
+        let h = match scope {
+            Some((ws_id, sess_id)) => self.handles.get_for_session(handle_id, ws_id, sess_id)?,
+            None => self.handles.get(handle_id)?,
+        };
         let branch = self.meta.get_branch(h.branch_id)?.ok_or(FsError::NotFound)?;
         if branch.epoch != h.branch_epoch {
             return Err(FsError::StaleEpoch);
@@ -183,12 +322,10 @@ impl HandleFastPath {
         Ok(h)
     }
 
-    pub fn stat(&self, handle_id: HandleId) -> FsResult<FileStat> {
-        let h = self.validate_handle(handle_id, RequiredCap::Read)?;
-        let meta = self
-            .meta
-            .get_inode(h.branch_id, h.inode_id)?
-            .ok_or(FsError::NotFound)?;
+    fn stat_inner(&self, handle_id: HandleId, scope: Option<(WorkspaceId, SessionId)>) -> FsResult<FileStat> {
+        let h = self.validate_handle_inner(handle_id, scope, RequiredCap::Read)?;
+        let _permit = self.quota.acquire_workspace_op_permit(h.workspace_id)?;
+        let (meta, _) = self.resolve_meta_with_lower(h.branch_id, h.inode_id)?;
         let mut st = FileStat::from(&meta);
         if let Some(d) = self.dirty.get_state(h.branch_id, h.inode_id) {
             st.size = d.effective_size(meta.size);
@@ -196,22 +333,55 @@ impl HandleFastPath {
         Ok(st)
     }
 
+    pub fn stat(&self, handle_id: HandleId) -> FsResult<FileStat> {
+        self.stat_inner(handle_id, None)
+    }
+
+    pub fn stat_scoped(
+        &self,
+        ws_id: WorkspaceId,
+        sess_id: SessionId,
+        handle_id: HandleId,
+    ) -> FsResult<FileStat> {
+        self.stat_inner(handle_id, Some((ws_id, sess_id)))
+    }
+
     pub fn batch_stat(&self, handle_ids: &[HandleId]) -> Vec<FsResult<FileStat>> {
         handle_ids.iter().map(|&id| self.stat(id)).collect()
     }
 
-    pub fn read_at(&self, handle_id: HandleId, offset: u64, len: usize) -> FsResult<Bytes> {
-        let _permit = self.quota.acquire_op_permit()?;
-        let h = self.validate_handle(handle_id, RequiredCap::Read)?;
-        let meta = self
-            .meta
-            .get_inode(h.branch_id, h.inode_id)?
-            .ok_or(FsError::NotFound)?;
+    fn read_at_inner(
+        &self,
+        handle_id: HandleId,
+        scope: Option<(WorkspaceId, SessionId)>,
+        offset: u64,
+        len: usize,
+    ) -> FsResult<Bytes> {
+        let h = self.validate_handle_inner(handle_id, scope, RequiredCap::Read)?;
+        let _permit = self.quota.acquire_workspace_op_permit(h.workspace_id)?;
+        let (meta, lower_entry) = self.resolve_meta_with_lower(h.branch_id, h.inode_id)?;
         if meta.kind != NodeKind::File {
             return Err(FsError::IsADirectory);
         }
         let d = self.dirty.get_state(h.branch_id, h.inode_id);
-        self.layout.read_with_dirty(&meta, d.as_ref(), offset, len)
+        let lower_ref = lower_entry.as_ref().map(|(l, _)| l.as_ref());
+        self.layout
+            .read_with_dirty_and_lower(&meta, lower_ref, d.as_ref(), offset, len)
+    }
+
+    pub fn read_at(&self, handle_id: HandleId, offset: u64, len: usize) -> FsResult<Bytes> {
+        self.read_at_inner(handle_id, None, offset, len)
+    }
+
+    pub fn read_at_scoped(
+        &self,
+        ws_id: WorkspaceId,
+        sess_id: SessionId,
+        handle_id: HandleId,
+        offset: u64,
+        len: usize,
+    ) -> FsResult<Bytes> {
+        self.read_at_inner(handle_id, Some((ws_id, sess_id)), offset, len)
     }
 
     pub fn read_into(
@@ -226,31 +396,71 @@ impl HandleFastPath {
         Ok(n)
     }
 
+    pub fn read_into_scoped(
+        &self,
+        ws_id: WorkspaceId,
+        sess_id: SessionId,
+        handle_id: HandleId,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> FsResult<usize> {
+        let bytes = self.read_at_scoped(ws_id, sess_id, handle_id, offset, dst.len())?;
+        let n = bytes.len().min(dst.len());
+        dst[..n].copy_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+
+    fn readv_inner(
+        &self,
+        handle_id: HandleId,
+        scope: Option<(WorkspaceId, SessionId)>,
+        ranges: &[(u64, usize)],
+    ) -> FsResult<Vec<Bytes>> {
+        let h = self.validate_handle_inner(handle_id, scope, RequiredCap::Read)?;
+        let _permit = self.quota.acquire_workspace_op_permit(h.workspace_id)?;
+        let (meta, lower_entry) = self.resolve_meta_with_lower(h.branch_id, h.inode_id)?;
+        if meta.kind != NodeKind::File {
+            return Err(FsError::IsADirectory);
+        }
+        let d = self.dirty.get_state(h.branch_id, h.inode_id);
+        let lower_ref = lower_entry.as_ref().map(|(l, _)| l.as_ref());
+        let mut out = Vec::with_capacity(ranges.len());
+        for &(off, len) in ranges {
+            out.push(
+                self.layout
+                    .read_with_dirty_and_lower(&meta, lower_ref, d.as_ref(), off, len)?,
+            );
+        }
+        Ok(out)
+    }
+
     pub fn readv(
         &self,
         handle_id: HandleId,
         ranges: &[(u64, usize)],
     ) -> FsResult<Vec<Bytes>> {
-        let _permit = self.quota.acquire_op_permit()?;
-        let h = self.validate_handle(handle_id, RequiredCap::Read)?;
-        let meta = self
-            .meta
-            .get_inode(h.branch_id, h.inode_id)?
-            .ok_or(FsError::NotFound)?;
-        if meta.kind != NodeKind::File {
-            return Err(FsError::IsADirectory);
-        }
-        let d = self.dirty.get_state(h.branch_id, h.inode_id);
-        let mut out = Vec::with_capacity(ranges.len());
-        for &(off, len) in ranges {
-            out.push(self.layout.read_with_dirty(&meta, d.as_ref(), off, len)?);
-        }
-        Ok(out)
+        self.readv_inner(handle_id, None, ranges)
     }
 
-    pub fn write_at(&self, handle_id: HandleId, offset: u64, data: &[u8]) -> FsResult<usize> {
-        let _permit = self.quota.acquire_op_permit()?;
-        let h = self.validate_handle(handle_id, RequiredCap::Write)?;
+    pub fn readv_scoped(
+        &self,
+        ws_id: WorkspaceId,
+        sess_id: SessionId,
+        handle_id: HandleId,
+        ranges: &[(u64, usize)],
+    ) -> FsResult<Vec<Bytes>> {
+        self.readv_inner(handle_id, Some((ws_id, sess_id)), ranges)
+    }
+
+    fn write_at_inner(
+        &self,
+        handle_id: HandleId,
+        scope: Option<(WorkspaceId, SessionId)>,
+        offset: u64,
+        data: &[u8],
+    ) -> FsResult<usize> {
+        let h = self.validate_handle_inner(handle_id, scope, RequiredCap::Write)?;
+        let _permit = self.quota.acquire_workspace_op_permit(h.workspace_id)?;
         let meta = self
             .meta
             .get_inode(h.branch_id, h.inode_id)?
@@ -292,6 +502,21 @@ impl HandleFastPath {
         Ok(data.len())
     }
 
+    pub fn write_at(&self, handle_id: HandleId, offset: u64, data: &[u8]) -> FsResult<usize> {
+        self.write_at_inner(handle_id, None, offset, data)
+    }
+
+    pub fn write_at_scoped(
+        &self,
+        ws_id: WorkspaceId,
+        sess_id: SessionId,
+        handle_id: HandleId,
+        offset: u64,
+        data: &[u8],
+    ) -> FsResult<usize> {
+        self.write_at_inner(handle_id, Some((ws_id, sess_id)), offset, data)
+    }
+
     pub fn writev(
         &self,
         handle_id: HandleId,
@@ -306,13 +531,57 @@ impl HandleFastPath {
         self.write_at(handle_id, offset, &combined)
     }
 
+    pub fn writev_scoped(
+        &self,
+        ws_id: WorkspaceId,
+        sess_id: SessionId,
+        handle_id: HandleId,
+        offset: u64,
+        iovecs: &[Bytes],
+    ) -> FsResult<usize> {
+        let total_len: usize = iovecs.iter().map(|b| b.len()).sum();
+        let mut combined = BytesMut::with_capacity(total_len);
+        for slice in iovecs {
+            combined.extend_from_slice(slice);
+        }
+        self.write_at_scoped(ws_id, sess_id, handle_id, offset, &combined)
+    }
+
     pub fn flush(&self, handle_id: HandleId, now_ns: u64) -> FsResult<()> {
         let h = self.validate_handle(handle_id, RequiredCap::Read)?;
+        let _permit = self.quota.acquire_workspace_op_permit(h.workspace_id)?;
+        self.flush_inode(h.branch_id, h.branch_epoch, h.workspace_id, h.inode_id, false, now_ns)
+    }
+
+    pub fn flush_scoped(
+        &self,
+        ws_id: WorkspaceId,
+        sess_id: SessionId,
+        handle_id: HandleId,
+        now_ns: u64,
+    ) -> FsResult<()> {
+        let h = self.validate_handle_inner(handle_id, Some((ws_id, sess_id)), RequiredCap::Read)?;
+        let _permit = self.quota.acquire_workspace_op_permit(h.workspace_id)?;
         self.flush_inode(h.branch_id, h.branch_epoch, h.workspace_id, h.inode_id, false, now_ns)
     }
 
     pub fn fsync(&self, handle_id: HandleId, now_ns: u64) -> FsResult<()> {
         let h = self.validate_handle(handle_id, RequiredCap::Read)?;
+        let _permit = self.quota.acquire_workspace_op_permit(h.workspace_id)?;
+        self.flush_inode(h.branch_id, h.branch_epoch, h.workspace_id, h.inode_id, true, now_ns)?;
+        self.txg.fsync_barrier(h.branch_id)?;
+        Ok(())
+    }
+
+    pub fn fsync_scoped(
+        &self,
+        ws_id: WorkspaceId,
+        sess_id: SessionId,
+        handle_id: HandleId,
+        now_ns: u64,
+    ) -> FsResult<()> {
+        let h = self.validate_handle_inner(handle_id, Some((ws_id, sess_id)), RequiredCap::Read)?;
+        let _permit = self.quota.acquire_workspace_op_permit(h.workspace_id)?;
         self.flush_inode(h.branch_id, h.branch_epoch, h.workspace_id, h.inode_id, true, now_ns)?;
         self.txg.fsync_barrier(h.branch_id)?;
         Ok(())
@@ -338,15 +607,29 @@ impl HandleFastPath {
             .get_inode(branch_id, inode_id)?
             .ok_or(FsError::NotFound)?;
         let active_rev = self.meta.active_revision(branch_id)?;
-        let (next_meta, staged, retired) = self.layout.prepare_flush(
-            &self.txg,
-            &self.quota,
-            workspace_id,
-            &current,
-            &dirty_state,
-            active_rev,
-            now_ns,
-        )?;
+        let lower_entry = self.get_branch_lower(branch_id);
+        let (next_meta, staged, retired) = match lower_entry {
+            Some((ref lower, mode)) => self.layout.prepare_flush_overlay(
+                &self.txg,
+                &self.quota,
+                workspace_id,
+                &current,
+                Some(lower.as_ref()),
+                mode,
+                &dirty_state,
+                active_rev,
+                now_ns,
+            )?,
+            None => self.layout.prepare_flush(
+                &self.txg,
+                &self.quota,
+                workspace_id,
+                &current,
+                &dirty_state,
+                active_rev,
+                now_ns,
+            )?,
+        };
         let staged_bytes: u64 = staged.iter().map(|s| s.size).sum();
 
         let checks = vec![

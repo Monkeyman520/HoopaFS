@@ -7,10 +7,10 @@ use crate::io::{HandleFastPath, HandleRegistry};
 use crate::isolation::{
     CapabilityRegistry, CapabilitySet, DualTrackQuota, Namespace, QuotaConfig, Session, Workspace,
 };
-use crate::layout::{FileLayoutEngine, LayoutConfig};
+use crate::layout::{FileLayoutEngine, LayoutConfig, OverlayCopyUpMode};
 use crate::maintenance::{HybridGc, PackCompactor, ReaderPinRegistry, ScrubEngine};
 use crate::profile::{FilesystemProfile, PortabilityProfile};
-use crate::provider::ManagedProvider;
+use crate::provider::{FrozenLower, ManagedProvider, OverlayProvider};
 use crate::traits::{SharedBlobStore, SharedMetadataStore};
 use crate::transaction::{TxgConfig, TxgCoordinator};
 use crate::types::{
@@ -193,6 +193,31 @@ impl HoopaCore {
             workspace_id,
             caller_identity: caller.into(),
         }
+    }
+
+    /// Creates a `FrozenLowerOverlay` provider bound to `upper_branch_id` and registers its
+    /// `FrozenLower` with `HandleFastPath` so read-only lower reads and `Extent Copy-up`
+    /// share the Core kernel's unified cache and `BranchEpoch` `ESTALE` enforcement (`ADR-0013`).
+    pub fn open_overlay_provider(
+        &self,
+        upper_branch_id: BranchId,
+        lower: Arc<dyn FrozenLower>,
+        copy_up_mode: OverlayCopyUpMode,
+    ) -> Arc<OverlayProvider> {
+        self.fast_path()
+            .register_branch_lower(upper_branch_id, lower.clone(), copy_up_mode);
+        Arc::new(OverlayProvider::new(
+            self.meta.clone(),
+            self.txg.clone(),
+            self.layout.clone(),
+            self.fast_path().clone(),
+            self.dirty.clone(),
+            self.caps.clone(),
+            self.quota.clone(),
+            self.handles.clone(),
+            lower,
+            copy_up_mode,
+        ))
     }
 
     pub fn meta(&self) -> &SharedMetadataStore {

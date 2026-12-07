@@ -890,6 +890,37 @@ impl RouteCMetadataStore {
         let rx = self.db.begin_read().map_err(|e| FsError::Io(e.to_string()))?;
         Ok(Self::load_commit_r(&rx, commit_id)?.chain_depth)
     }
+
+    fn paginate_dentry_map(
+        map: BTreeMap<String, Option<InodeId>>,
+        cookie: Option<&ReaddirCookie>,
+        limit: usize,
+    ) -> FsResult<ReaddirPage> {
+        let max_items = if limit == 0 { usize::MAX } else { limit };
+        let mut entries = Vec::new();
+        let mut next_cookie = None;
+        for (name, target) in map {
+            let Some(ino) = target else { continue };
+            if let Some(c) = cookie {
+                if name <= c.0 {
+                    continue;
+                }
+            }
+            if entries.len() < max_items {
+                entries.push(Dentry {
+                    name,
+                    inode_id: ino,
+                });
+            } else {
+                next_cookie = entries.last().map(|d| ReaddirCookie(d.name.clone()));
+                break;
+            }
+        }
+        Ok(ReaddirPage {
+            entries,
+            next_cookie,
+        })
+    }
 }
 
 impl MetadataStore for RouteCMetadataStore {
@@ -1325,30 +1356,25 @@ impl MetadataStore for RouteCMetadataStore {
             map.insert(name.to_string(), cell.val);
         }
 
-        let max_items = if limit == 0 { usize::MAX } else { limit };
-        let mut entries = Vec::new();
-        let mut next_cookie = None;
-        for (name, target) in map {
-            let Some(ino) = target else { continue };
-            if let Some(c) = cookie {
-                if name <= c.0 {
-                    continue;
-                }
-            }
-            if entries.len() < max_items {
-                entries.push(Dentry {
-                    name,
-                    inode_id: ino,
-                });
-            } else {
-                next_cookie = entries.last().map(|d| ReaddirCookie(d.name.clone()));
-                break;
-            }
+        Self::paginate_dentry_map(map, cookie, limit)
+    }
+
+    fn readdir_at_commit(
+        &self,
+        commit: CommitId,
+        parent: InodeId,
+        cookie: Option<&ReaddirCookie>,
+        limit: usize,
+    ) -> FsResult<ReaddirPage> {
+        let rx = self.db.begin_read().map_err(|e| FsError::Io(e.to_string()))?;
+        let parent_meta =
+            Self::get_commit_inode_r(&rx, commit, parent)?.ok_or(FsError::NotFound)?;
+        if parent_meta.kind != NodeKind::Dir {
+            return Err(FsError::NotADirectory);
         }
-        Ok(ReaddirPage {
-            entries,
-            next_cookie,
-        })
+        let mut map: BTreeMap<String, Option<InodeId>> = BTreeMap::new();
+        Self::collect_commit_dir_r(&rx, commit, parent, &mut map)?;
+        Self::paginate_dentry_map(map, cookie, limit)
     }
 
     fn get_branch(&self, branch: BranchId) -> FsResult<Option<BranchMeta>> {

@@ -1,17 +1,28 @@
 use bytes::Bytes;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::cache::{DirtyFileState, L1ImmutableBlobCache};
 use crate::error::{FsError, FsResult};
 use crate::isolation::DualTrackQuota;
 use crate::maintenance::pin::ReaderPinRegistry;
+use crate::provider::lower::FrozenLower;
 use crate::traits::{BlobStore, MetadataStore, ObjectRecord};
 use crate::transaction::TxgCoordinator;
 use crate::types::{
     BlobId, ContentRevision, DEFAULT_CHUNK_SIZE, ExtentEntry, INLINE_THRESHOLD_DEFAULT,
-    INLINE_THRESHOLD_MAX, InodeMeta, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, ReserveClass, WorkspaceId,
+    INLINE_THRESHOLD_MAX, InodeMeta, LowerExtentRef, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, ReserveClass,
+    WorkspaceId,
 };
+
+const MAX_OVERLAY_EXTENTS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayCopyUpMode {
+    #[default]
+    ExtentCopyUp,
+    FullCopyUp,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct LayoutConfig {
@@ -46,8 +57,8 @@ impl LayoutConfig {
     }
 }
 
-/// Decouples logical file byte layout (Inline / Chunked Extents / Sparse Zero-Fill)
-/// from physical `BlobStore` placement and `LocationGeneration` (ADR-0009, ADR-0010).
+/// Decouples logical file byte layout (Inline / Chunked Extents / Lower Extent Refs / Sparse Zero-Fill)
+/// from physical `BlobStore` placement and `LocationGeneration` (ADR-0009, ADR-0010, ADR-0013).
 pub struct FileLayoutEngine {
     cfg: LayoutConfig,
     meta: Arc<dyn MetadataStore>,
@@ -86,6 +97,18 @@ impl FileLayoutEngine {
         offset: u64,
         len: usize,
     ) -> FsResult<Bytes> {
+        self.read_committed_range_with_lower(inode, None, offset, len)
+    }
+
+    /// Reads committed bytes `[offset, offset + len)`, assembling read-only `lower_extents`
+    /// from `FrozenLower` underneath upper `extents` / `inline_data` (`Extent Copy-up`, ADR-054).
+    pub fn read_committed_range_with_lower(
+        &self,
+        inode: &InodeMeta,
+        lower: Option<&dyn FrozenLower>,
+        offset: u64,
+        len: usize,
+    ) -> FsResult<Bytes> {
         if len == 0 || offset >= inode.size {
             return Ok(Bytes::new());
         }
@@ -102,6 +125,31 @@ impl FileLayoutEngine {
         }
 
         let req_end = offset + avail as u64;
+
+        if !inode.lower_extents.is_empty() {
+            let lower_ref = lower.ok_or_else(|| {
+                FsError::CorruptionDetected("lower_extents present without FrozenLower".into())
+            })?;
+            for lext in &inode.lower_extents {
+                let lext_end = lext.logical_offset + lext.len;
+                if lext_end <= offset || lext.logical_offset >= req_end {
+                    continue;
+                }
+                let overlap_start = offset.max(lext.logical_offset);
+                let overlap_end = req_end.min(lext_end);
+                let overlap_len = (overlap_end - overlap_start) as usize;
+                let dst_off = (overlap_start - offset) as usize;
+                let in_ext_off = overlap_start - lext.logical_offset;
+                let slice = lower_ref.read_range(
+                    lext.lower_inode,
+                    lext.lower_offset + in_ext_off,
+                    overlap_len,
+                )?;
+                let copy_len = slice.len().min(overlap_len);
+                out[dst_off..dst_off + copy_len].copy_from_slice(&slice[..copy_len]);
+            }
+        }
+
         for ext in &inode.extents {
             let ext_end = ext.logical_offset + ext.len;
             if ext_end <= offset || ext.logical_offset >= req_end {
@@ -163,8 +211,19 @@ impl FileLayoutEngine {
         offset: u64,
         len: usize,
     ) -> FsResult<Bytes> {
+        self.read_with_dirty_and_lower(inode, None, dirty, offset, len)
+    }
+
+    pub fn read_with_dirty_and_lower(
+        &self,
+        inode: &InodeMeta,
+        lower: Option<&dyn FrozenLower>,
+        dirty: Option<&DirtyFileState>,
+        offset: u64,
+        len: usize,
+    ) -> FsResult<Bytes> {
         let Some(d) = dirty else {
-            return self.read_committed_range(inode, offset, len);
+            return self.read_committed_range_with_lower(inode, lower, offset, len);
         };
         let eff_size = d.effective_size(inode.size);
         if len == 0 || offset >= eff_size {
@@ -179,7 +238,7 @@ impl FileLayoutEngine {
         };
         if offset < base_cap {
             let base_len = (base_cap - offset).min(avail as u64) as usize;
-            let base = self.read_committed_range(inode, offset, base_len)?;
+            let base = self.read_committed_range_with_lower(inode, lower, offset, base_len)?;
             let n = base.len().min(base_len);
             out[..n].copy_from_slice(&base[..n]);
         }
@@ -214,6 +273,191 @@ impl FileLayoutEngine {
         active_rev: u64,
         now_ns: u64,
     ) -> FsResult<(InodeMeta, Vec<ObjectRecord>, Vec<BlobId>)> {
+        self.prepare_flush_chunked_with_lower(
+            txg,
+            quota,
+            workspace_id,
+            current,
+            None,
+            dirty,
+            active_rev,
+            now_ns,
+        )
+    }
+
+    /// Overlay-aware flush implementing core **`Extent Copy-up`** (staging ONLY modified byte ranges
+    /// as upper blobs while retaining `LowerExtentRef`s for untouched lower regions) and `Full Copy-up` fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_flush_overlay(
+        &self,
+        txg: &TxgCoordinator,
+        quota: &DualTrackQuota,
+        workspace_id: WorkspaceId,
+        current: &InodeMeta,
+        lower: Option<&dyn FrozenLower>,
+        copy_up_mode: OverlayCopyUpMode,
+        dirty: &DirtyFileState,
+        active_rev: u64,
+        now_ns: u64,
+    ) -> FsResult<(InodeMeta, Vec<ObjectRecord>, Vec<BlobId>)> {
+        if lower.is_none() || (current.lower_extents.is_empty() && current.overlay_lower_ino.is_none())
+        {
+            return self.prepare_flush(
+                txg,
+                quota,
+                workspace_id,
+                current,
+                dirty,
+                active_rev,
+                now_ns,
+            );
+        }
+
+        let new_size = dirty.effective_size(current.size);
+        if new_size == 0 || new_size <= self.cfg.inline_threshold as u64 || copy_up_mode == OverlayCopyUpMode::FullCopyUp || current.inline_data.is_some() {
+            return self.prepare_flush_chunked_with_lower(
+                txg,
+                quota,
+                workspace_id,
+                current,
+                lower,
+                dirty,
+                active_rev,
+                now_ns,
+            );
+        }
+
+        // Extent Copy-up path (ADR-054, ADR-0013):
+        let base_cap = match dirty.truncate_floor {
+            Some(f) => f.min(new_size),
+            None => current.size.min(new_size),
+        };
+        let dirty_intervals = merge_dirty_intervals(&dirty.writes, new_size);
+
+        // Clip existing lower and upper extents to [0, base_cap) and carve out dirty write intervals.
+        let mut surviving_lower = Vec::new();
+        for lext in &current.lower_extents {
+            let clipped_end = (lext.logical_offset + lext.len).min(base_cap);
+            if clipped_end <= lext.logical_offset {
+                continue;
+            }
+            for (sub_s, sub_len) in subtract_intervals(
+                lext.logical_offset,
+                clipped_end - lext.logical_offset,
+                &dirty_intervals,
+            ) {
+                surviving_lower.push(LowerExtentRef {
+                    logical_offset: sub_s,
+                    lower_inode: lext.lower_inode,
+                    lower_offset: lext.lower_offset + (sub_s - lext.logical_offset),
+                    len: sub_len,
+                });
+            }
+        }
+
+        let mut surviving_upper = Vec::new();
+        let mut surviving_blobs = BTreeSet::new();
+        for ext in &current.extents {
+            let clipped_end = (ext.logical_offset + ext.len).min(base_cap);
+            if clipped_end <= ext.logical_offset {
+                continue;
+            }
+            for (sub_s, sub_len) in subtract_intervals(
+                ext.logical_offset,
+                clipped_end - ext.logical_offset,
+                &dirty_intervals,
+            ) {
+                surviving_blobs.insert(ext.blob_id);
+                surviving_upper.push(ExtentEntry {
+                    logical_offset: sub_s,
+                    blob_id: ext.blob_id,
+                    blob_offset: ext.blob_offset + (sub_s - ext.logical_offset),
+                    len: sub_len,
+                });
+            }
+        }
+
+        let chunk_sz = self.cfg.chunk_size as u64;
+        let est_new_extents: usize = dirty_intervals
+            .iter()
+            .map(|(s, e)| (e - s).div_ceil(chunk_sz) as usize)
+            .sum();
+        if surviving_lower.len() + surviving_upper.len() + est_new_extents > MAX_OVERLAY_EXTENTS {
+            // Bounded fragmentation guard: compact into Full Copy-up chunks.
+            return self.prepare_flush_chunked_with_lower(
+                txg,
+                quota,
+                workspace_id,
+                current,
+                lower,
+                dirty,
+                active_rev,
+                now_ns,
+            );
+        }
+
+        let mut staged = Vec::new();
+        let mut new_upper = Vec::new();
+        for (ds, de) in dirty_intervals {
+            let mut cur = ds;
+            while cur < de {
+                let slice_end = (cur + chunk_sz).min(de);
+                let slice_len = (slice_end - cur) as usize;
+                let bytes = self.read_with_dirty_and_lower(
+                    current,
+                    lower,
+                    Some(dirty),
+                    cur,
+                    slice_len,
+                )?;
+                let obj = stage_checked(txg, quota, workspace_id, &bytes, active_rev, &mut staged)?;
+                let bid = obj.blob_id;
+                staged.push(obj);
+                new_upper.push(ExtentEntry {
+                    logical_offset: cur,
+                    blob_id: bid,
+                    blob_offset: 0,
+                    len: slice_len as u64,
+                });
+                cur = slice_end;
+            }
+        }
+
+        let mut retired = Vec::new();
+        let mut seen_retired = BTreeSet::new();
+        for old in &current.extents {
+            if !surviving_blobs.contains(&old.blob_id) && seen_retired.insert(old.blob_id) {
+                retired.push(old.blob_id);
+            }
+        }
+
+        surviving_upper.extend(new_upper);
+        surviving_upper.sort_by_key(|e| e.logical_offset);
+        surviving_lower.sort_by_key(|e| e.logical_offset);
+
+        let mut next = current.clone();
+        next.size = new_size;
+        next.content_rev = ContentRevision(current.content_rev.0 + 1);
+        next.mtime_ns = now_ns;
+        next.ctime_ns = now_ns;
+        next.inline_data = None;
+        next.extents = surviving_upper;
+        next.lower_extents = surviving_lower;
+        Ok((next, staged, retired))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_flush_chunked_with_lower(
+        &self,
+        txg: &TxgCoordinator,
+        quota: &DualTrackQuota,
+        workspace_id: WorkspaceId,
+        current: &InodeMeta,
+        lower: Option<&dyn FrozenLower>,
+        dirty: &DirtyFileState,
+        active_rev: u64,
+        now_ns: u64,
+    ) -> FsResult<(InodeMeta, Vec<ObjectRecord>, Vec<BlobId>)> {
         let mut next = current.clone();
         let new_size = dirty.effective_size(current.size);
         next.size = new_size;
@@ -228,39 +472,52 @@ impl FileLayoutEngine {
             for ext in next.extents.drain(..) {
                 retired.push(ext.blob_id);
             }
+            next.lower_extents.clear();
             next.inline_data = Some(Vec::new());
             return Ok((next, staged, retired));
         }
 
         if new_size <= self.cfg.inline_threshold as u64 {
-            let full = self.read_with_dirty(current, Some(dirty), 0, new_size as usize)?;
+            let full =
+                self.read_with_dirty_and_lower(current, lower, Some(dirty), 0, new_size as usize)?;
             for ext in next.extents.drain(..) {
                 retired.push(ext.blob_id);
             }
+            next.lower_extents.clear();
             next.inline_data = Some(full.to_vec());
             return Ok((next, staged, retired));
         }
 
-        // Chunked extents layout (> inline_threshold):
         let chunk_sz = self.cfg.chunk_size as u64;
         let num_chunks = new_size.div_ceil(chunk_sz);
 
-        // Map existing chunk-aligned extents
         let mut existing_chunks: BTreeMap<u64, ExtentEntry> = BTreeMap::new();
         let was_inline = current.inline_data.is_some();
+        let mut lower_touched_chunks = BTreeSet::new();
+        for lext in &current.lower_extents {
+            let start_idx = lext.logical_offset / chunk_sz;
+            let end_idx = (lext.logical_offset + lext.len.saturating_sub(1)) / chunk_sz;
+            for idx in start_idx..=end_idx {
+                if idx < num_chunks {
+                    lower_touched_chunks.insert(idx);
+                }
+            }
+        }
         for ext in &current.extents {
             if ext.logical_offset % chunk_sz == 0 && ext.len <= chunk_sz {
                 existing_chunks.insert(ext.logical_offset / chunk_sz, ext.clone());
+            } else {
+                retired.push(ext.blob_id);
             }
         }
 
-        // Determine which chunk indices are touched by dirty writes, truncation, or inline promotion
-        let mut dirty_chunks = std::collections::BTreeSet::new();
+        let mut dirty_chunks = BTreeSet::new();
         if was_inline {
             for idx in 0..num_chunks {
                 dirty_chunks.insert(idx);
             }
         } else {
+            dirty_chunks.extend(lower_touched_chunks);
             for (w_off, w_bytes) in &dirty.writes {
                 if w_bytes.is_empty() {
                     continue;
@@ -304,29 +561,21 @@ impl FileLayoutEngine {
                 retired.push(old_ext.blob_id);
             }
 
-            let chunk_bytes = self.read_with_dirty(current, Some(dirty), c_start, c_len as usize)?;
-            if let Err(e) = quota.reserve_exclusive_physical(workspace_id, chunk_bytes.len() as u64)
-            {
-                for s in &staged {
-                    quota.release_exclusive_physical(workspace_id, s.size);
-                }
-                return Err(e);
-            }
-            let obj = match txg.stage_blob(
+            let chunk_bytes = self.read_with_dirty_and_lower(
+                current,
+                lower,
+                Some(dirty),
+                c_start,
+                c_len as usize,
+            )?;
+            let obj = stage_checked(
+                txg,
+                quota,
+                workspace_id,
                 &chunk_bytes,
-                ReserveClass::UserWrite,
-                Some(workspace_id.0),
                 active_rev,
-            ) {
-                Ok(o) => o,
-                Err(e) => {
-                    quota.release_exclusive_physical(workspace_id, chunk_bytes.len() as u64);
-                    for s in &staged {
-                        quota.release_exclusive_physical(workspace_id, s.size);
-                    }
-                    return Err(e);
-                }
-            };
+                &mut staged,
+            )?;
             let bid = obj.blob_id;
             staged.push(obj);
             new_extents.push(ExtentEntry {
@@ -339,6 +588,86 @@ impl FileLayoutEngine {
 
         next.inline_data = None;
         next.extents = new_extents;
+        next.lower_extents.clear();
         Ok((next, staged, retired))
     }
+}
+
+fn stage_checked(
+    txg: &TxgCoordinator,
+    quota: &DualTrackQuota,
+    workspace_id: WorkspaceId,
+    bytes: &[u8],
+    active_rev: u64,
+    already_staged: &mut Vec<ObjectRecord>,
+) -> FsResult<ObjectRecord> {
+    if let Err(e) = quota.reserve_exclusive_physical(workspace_id, bytes.len() as u64) {
+        for s in already_staged.iter() {
+            quota.release_exclusive_physical(workspace_id, s.size);
+        }
+        return Err(e);
+    }
+    match txg.stage_blob(bytes, ReserveClass::UserWrite, Some(workspace_id.0), active_rev) {
+        Ok(o) => Ok(o),
+        Err(e) => {
+            quota.release_exclusive_physical(workspace_id, bytes.len() as u64);
+            for s in already_staged.iter() {
+                quota.release_exclusive_physical(workspace_id, s.size);
+            }
+            Err(e)
+        }
+    }
+}
+
+fn merge_dirty_intervals(writes: &[(u64, Vec<u8>)], max_end: u64) -> Vec<(u64, u64)> {
+    let mut intervals: Vec<(u64, u64)> = writes
+        .iter()
+        .filter_map(|(off, bytes)| {
+            if bytes.is_empty() || *off >= max_end {
+                None
+            } else {
+                Some((*off, (*off + bytes.len() as u64).min(max_end)))
+            }
+        })
+        .collect();
+    intervals.sort_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (s, e) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+fn subtract_intervals(orig_start: u64, orig_len: u64, sorted_cuts: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    if orig_len == 0 {
+        return Vec::new();
+    }
+    let mut cur = orig_start;
+    let orig_end = orig_start + orig_len;
+    let mut out = Vec::new();
+    for &(cs, ce) in sorted_cuts {
+        if ce <= cur {
+            continue;
+        }
+        if cs >= orig_end {
+            break;
+        }
+        if cs > cur {
+            out.push((cur, cs - cur));
+        }
+        cur = cur.max(ce);
+        if cur >= orig_end {
+            break;
+        }
+    }
+    if cur < orig_end {
+        out.push((cur, orig_end - cur));
+    }
+    out
 }
