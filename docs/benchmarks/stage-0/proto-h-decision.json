@@ -1,0 +1,143 @@
+{
+  "title": "Stage 0B Prototype H: Remote Simulation, Transaction Caps & Unknown Idempotency",
+  "host_os": "windows",
+  "host_arch": "x86_64",
+  "cpu_threads": 8,
+  "tier": "Decision",
+  "seed": 20261207,
+  "command": "D:\\HoopaFS\\prototypes\\target\\release\\proto_remote_bench.exe --tier decision --seed 20261207 --out docs/benchmarks/stage-0",
+  "records": [
+    {
+      "prototype": "proto-h",
+      "engine_or_variant": "RemoteSim-rtt0ms-drop0.00",
+      "workload": "idempotent_commit_with_unknown_retry",
+      "durability": "Writeback",
+      "stats": {
+        "count": 40,
+        "total_ms": 0.45990000000000003,
+        "ops_per_sec": 86975.42944118286,
+        "mean_us": 8.0725,
+        "p50_us": 6.3,
+        "p95_us": 9.8,
+        "p99_us": 51.3,
+        "p999_us": 51.3
+      },
+      "metrics": {
+        "drop_prob": 0.0,
+        "idempotent_hits": 0.0,
+        "rtt_ms": 0.0,
+        "unknown_outcomes": 0.0
+      }
+    },
+    {
+      "prototype": "proto-h",
+      "engine_or_variant": "RemoteSim-rtt0ms-drop0.25",
+      "workload": "idempotent_commit_with_unknown_retry",
+      "durability": "Writeback",
+      "stats": {
+        "count": 40,
+        "total_ms": 0.3531,
+        "ops_per_sec": 113282.35627301047,
+        "mean_us": 7.22,
+        "p50_us": 5.7,
+        "p95_us": 18.1,
+        "p99_us": 20.0,
+        "p999_us": 20.0
+      },
+      "metrics": {
+        "drop_prob": 0.25,
+        "idempotent_hits": 12.0,
+        "rtt_ms": 0.0,
+        "unknown_outcomes": 12.0
+      }
+    },
+    {
+      "prototype": "proto-h",
+      "engine_or_variant": "RemoteSim-rtt5ms-drop0.00",
+      "workload": "idempotent_commit_with_unknown_retry",
+      "durability": "Writeback",
+      "stats": {
+        "count": 40,
+        "total_ms": 234.6492,
+        "ops_per_sec": 170.46723364068575,
+        "mean_us": 5855.905,
+        "p50_us": 5695.8,
+        "p95_us": 6543.5,
+        "p99_us": 6891.1,
+        "p999_us": 6891.1
+      },
+      "metrics": {
+        "drop_prob": 0.0,
+        "idempotent_hits": 0.0,
+        "rtt_ms": 5.0,
+        "unknown_outcomes": 0.0
+      }
+    },
+    {
+      "prototype": "proto-h",
+      "engine_or_variant": "RemoteSim-rtt5ms-drop0.25",
+      "workload": "idempotent_commit_with_unknown_retry",
+      "durability": "Writeback",
+      "stats": {
+        "count": 40,
+        "total_ms": 309.5986,
+        "ops_per_sec": 129.19955064396285,
+        "mean_us": 7730.095,
+        "p50_us": 6435.9,
+        "p95_us": 11992.5,
+        "p99_us": 12039.4,
+        "p999_us": 12039.4
+      },
+      "metrics": {
+        "drop_prob": 0.25,
+        "idempotent_hits": 13.0,
+        "rtt_ms": 5.0,
+        "unknown_outcomes": 13.0
+      }
+    },
+    {
+      "prototype": "proto-h",
+      "engine_or_variant": "RemoteSim-rtt25ms-drop0.00",
+      "workload": "idempotent_commit_with_unknown_retry",
+      "durability": "Writeback",
+      "stats": {
+        "count": 40,
+        "total_ms": 1039.5379,
+        "ops_per_sec": 38.478635555278935,
+        "mean_us": 25977.055,
+        "p50_us": 25775.4,
+        "p95_us": 26624.7,
+        "p99_us": 29970.8,
+        "p999_us": 29970.8
+      },
+      "metrics": {
+        "drop_prob": 0.0,
+        "idempotent_hits": 0.0,
+        "rtt_ms": 25.0,
+        "unknown_outcomes": 0.0
+      }
+    },
+    {
+      "prototype": "proto-h",
+      "engine_or_variant": "RemoteSim-rtt25ms-drop0.25",
+      "workload": "idempotent_commit_with_unknown_retry",
+      "durability": "Writeback",
+      "stats": {
+        "count": 40,
+        "total_ms": 1370.6731,
+        "ops_per_sec": 29.182742405902623,
+        "mean_us": 34255.6775,
+        "p50_us": 26358.4,
+        "p95_us": 51833.2,
+        "p99_us": 52279.2,
+        "p999_us": 52279.2
+      },
+      "metrics": {
+        "drop_prob": 0.25,
+        "idempotent_hits": 13.0,
+        "rtt_ms": 25.0,
+        "unknown_outcomes": 13.0
+      }
+    }
+  ]
+}

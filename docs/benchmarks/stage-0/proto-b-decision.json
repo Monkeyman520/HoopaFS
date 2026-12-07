@@ -1,0 +1,451 @@
+{
+  "title": "Stage 0A Prototype B: Single Pool Writer, Group Commit & TXG Barrier",
+  "host_os": "windows",
+  "host_arch": "x86_64",
+  "cpu_threads": 8,
+  "tier": "Decision",
+  "seed": 20261207,
+  "command": "D:\\HoopaFS\\prototypes\\target\\release\\proto_txg_bench.exe --tier decision --seed 20261207 --out docs/benchmarks/stage-0",
+  "records": [
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "RouteD+WAL-Writeback",
+      "workload": "workers_1_branches_1",
+      "durability": "Writeback",
+      "stats": {
+        "count": 150,
+        "total_ms": 8.5213,
+        "ops_per_sec": 17602.947907009493,
+        "mean_us": 38.30733333333333,
+        "p50_us": 20.8,
+        "p95_us": 107.4,
+        "p99_us": 329.5,
+        "p999_us": 345.0
+      },
+      "metrics": {
+        "avg_batch_size": 1.0,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 12.277999999999988,
+        "workers": 1.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "RouteD+WAL-GroupCommit-Durable-TXG",
+      "workload": "workers_1_branches_1",
+      "durability": "Durable",
+      "stats": {
+        "count": 150,
+        "total_ms": 319.8904,
+        "ops_per_sec": 468.91060188114426,
+        "mean_us": 2109.246,
+        "p50_us": 2457.7,
+        "p95_us": 3536.9,
+        "p99_us": 5399.1,
+        "p999_us": 10576.0
+      },
+      "metrics": {
+        "avg_batch_size": 1.0,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 1988.3539999999987,
+        "workers": 1.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "RouteD+WAL-PerOp-Durable-TXG",
+      "workload": "workers_1_branches_1",
+      "durability": "Durable",
+      "stats": {
+        "count": 50,
+        "total_ms": 95.3025,
+        "ops_per_sec": 524.6452086776318,
+        "mean_us": 1891.458,
+        "p50_us": 1356.8,
+        "p95_us": 3720.0,
+        "p99_us": 4649.5,
+        "p999_us": 4649.5
+      },
+      "metrics": {
+        "avg_batch_size": 1.0,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 82.79,
+        "workers": 1.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "MutableHead+redb-Durable-TXG",
+      "workload": "workers_1_branches_1",
+      "durability": "Durable",
+      "stats": {
+        "count": 30,
+        "total_ms": 193.93079999999998,
+        "ops_per_sec": 154.69435489360123,
+        "mean_us": 6347.196666666667,
+        "p50_us": 6189.5,
+        "p95_us": 8116.8,
+        "p99_us": 8562.9,
+        "p999_us": 8562.9
+      },
+      "metrics": {
+        "avg_batch_size": 1.0,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 2890.4966666666664,
+        "workers": 1.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "RouteD-Volatile",
+      "workload": "workers_1_branches_1",
+      "durability": "Volatile",
+      "stats": {
+        "count": 150,
+        "total_ms": 8.4132,
+        "ops_per_sec": 17829.12565967765,
+        "mean_us": 51.15266666666666,
+        "p50_us": 31.8,
+        "p95_us": 126.2,
+        "p99_us": 165.5,
+        "p999_us": 586.8
+      },
+      "metrics": {
+        "avg_batch_size": 1.0,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 18.60400000000001,
+        "workers": 1.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "RouteD+WAL-Writeback",
+      "workload": "workers_4_branches_1",
+      "durability": "Writeback",
+      "stats": {
+        "count": 600,
+        "total_ms": 11.790099999999999,
+        "ops_per_sec": 50890.15360344696,
+        "mean_us": 73.26366666666667,
+        "p50_us": 56.5,
+        "p95_us": 177.1,
+        "p99_us": 255.8,
+        "p999_us": 508.2
+      },
+      "metrics": {
+        "avg_batch_size": 2.586206896551724,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 45.201666666666654,
+        "workers": 4.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "RouteD+WAL-GroupCommit-Durable-TXG",
+      "workload": "workers_4_branches_1",
+      "durability": "Durable",
+      "stats": {
+        "count": 600,
+        "total_ms": 324.1824,
+        "ops_per_sec": 1850.8099144185496,
+        "mean_us": 2134.5381666666667,
+        "p50_us": 2364.0,
+        "p95_us": 3645.2,
+        "p99_us": 5349.1,
+        "p999_us": 5752.8
+      },
+      "metrics": {
+        "avg_batch_size": 3.9735099337748343,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 2062.4181666666655,
+        "workers": 4.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "RouteD+WAL-PerOp-Durable-TXG",
+      "workload": "workers_4_branches_1",
+      "durability": "Durable",
+      "stats": {
+        "count": 200,
+        "total_ms": 419.6124,
+        "ops_per_sec": 476.63033790231174,
+        "mean_us": 8294.1525,
+        "p50_us": 7716.5,
+        "p95_us": 12991.3,
+        "p99_us": 13733.8,
+        "p999_us": 16164.5
+      },
+      "metrics": {
+        "avg_batch_size": 3.9215686274509802,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 6185.218499999999,
+        "workers": 4.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "MutableHead+redb-Durable-TXG",
+      "workload": "workers_4_branches_1",
+      "durability": "Durable",
+      "stats": {
+        "count": 120,
+        "total_ms": 527.3154,
+        "ops_per_sec": 227.56778959992445,
+        "mean_us": 17328.96,
+        "p50_us": 16418.2,
+        "p95_us": 23663.6,
+        "p99_us": 49089.6,
+        "p999_us": 49541.2
+      },
+      "metrics": {
+        "avg_batch_size": 3.870967741935484,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 13589.086666666668,
+        "workers": 4.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "RouteD-Volatile",
+      "workload": "workers_4_branches_1",
+      "durability": "Volatile",
+      "stats": {
+        "count": 600,
+        "total_ms": 11.9048,
+        "ops_per_sec": 50399.83872051609,
+        "mean_us": 68.2245,
+        "p50_us": 38.8,
+        "p95_us": 154.6,
+        "p99_us": 544.5,
+        "p999_us": 2120.1
+      },
+      "metrics": {
+        "avg_batch_size": 1.910828025477707,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 34.80333333333337,
+        "workers": 4.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "RouteD+WAL-Writeback",
+      "workload": "workers_16_branches_1",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2400,
+        "total_ms": 42.0911,
+        "ops_per_sec": 57019.17982661418,
+        "mean_us": 269.472375,
+        "p50_us": 236.3,
+        "p95_us": 571.5,
+        "p99_us": 927.0,
+        "p999_us": 1075.4
+      },
+      "metrics": {
+        "avg_batch_size": 13.333333333333334,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 241.88320833333307,
+        "workers": 16.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "RouteD+WAL-GroupCommit-Durable-TXG",
+      "workload": "workers_16_branches_1",
+      "durability": "Durable",
+      "stats": {
+        "count": 2400,
+        "total_ms": 232.06199999999998,
+        "ops_per_sec": 10342.063758823073,
+        "mean_us": 1533.2379583333332,
+        "p50_us": 1291.6,
+        "p95_us": 2833.6,
+        "p99_us": 4701.3,
+        "p999_us": 5077.3
+      },
+      "metrics": {
+        "avg_batch_size": 15.894039735099337,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 1493.9684583333321,
+        "workers": 16.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "RouteD+WAL-PerOp-Durable-TXG",
+      "workload": "workers_16_branches_1",
+      "durability": "Durable",
+      "stats": {
+        "count": 800,
+        "total_ms": 1001.1049999999999,
+        "ops_per_sec": 799.1169757418054,
+        "mean_us": 19847.638875,
+        "p50_us": 19688.3,
+        "p95_us": 23942.1,
+        "p99_us": 27464.9,
+        "p999_us": 29000.3
+      },
+      "metrics": {
+        "avg_batch_size": 15.384615384615385,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 18550.405374999995,
+        "workers": 16.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "MutableHead+redb-Durable-TXG",
+      "workload": "workers_16_branches_1",
+      "durability": "Durable",
+      "stats": {
+        "count": 480,
+        "total_ms": 814.7692,
+        "ops_per_sec": 589.1238893173675,
+        "mean_us": 26757.465,
+        "p50_us": 26846.8,
+        "p95_us": 33300.5,
+        "p99_us": 38401.5,
+        "p999_us": 39835.7
+      },
+      "metrics": {
+        "avg_batch_size": 15.483870967741936,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 25069.93291666668,
+        "workers": 16.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "RouteD-Volatile",
+      "workload": "workers_16_branches_1",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2400,
+        "total_ms": 38.7125,
+        "ops_per_sec": 61995.47949628673,
+        "mean_us": 247.23075,
+        "p50_us": 212.1,
+        "p95_us": 449.1,
+        "p99_us": 958.6,
+        "p999_us": 1132.3
+      },
+      "metrics": {
+        "avg_batch_size": 13.40782122905028,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 224.64216666666664,
+        "workers": 16.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "RouteD+WAL-Writeback",
+      "workload": "workers_64_branches_1",
+      "durability": "Writeback",
+      "stats": {
+        "count": 9600,
+        "total_ms": 186.0433,
+        "ops_per_sec": 51600.89076037675,
+        "mean_us": 1203.2403020833333,
+        "p50_us": 966.3,
+        "p95_us": 2577.1,
+        "p99_us": 3796.7,
+        "p999_us": 4501.6
+      },
+      "metrics": {
+        "avg_batch_size": 58.18181818181818,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 1178.2253854166681,
+        "workers": 64.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "RouteD+WAL-GroupCommit-Durable-TXG",
+      "workload": "workers_64_branches_1",
+      "durability": "Durable",
+      "stats": {
+        "count": 9600,
+        "total_ms": 356.47,
+        "ops_per_sec": 26930.737509467835,
+        "mean_us": 2343.2701979166663,
+        "p50_us": 2032.6,
+        "p95_us": 4018.2,
+        "p99_us": 4547.9,
+        "p999_us": 6343.5
+      },
+      "metrics": {
+        "avg_batch_size": 63.1578947368421,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 2309.8984270833307,
+        "workers": 64.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "RouteD+WAL-PerOp-Durable-TXG",
+      "workload": "workers_64_branches_1",
+      "durability": "Durable",
+      "stats": {
+        "count": 3200,
+        "total_ms": 3962.3012,
+        "ops_per_sec": 807.6114960669826,
+        "mean_us": 78394.76940625,
+        "p50_us": 78637.0,
+        "p95_us": 88395.8,
+        "p99_us": 99285.0,
+        "p999_us": 100922.7
+      },
+      "metrics": {
+        "avg_batch_size": 61.53846153846154,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 77094.28878125001,
+        "workers": 64.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "MutableHead+redb-Durable-TXG",
+      "workload": "workers_64_branches_1",
+      "durability": "Durable",
+      "stats": {
+        "count": 1920,
+        "total_ms": 3301.8592,
+        "ops_per_sec": 581.4905735532273,
+        "mean_us": 108073.78609375,
+        "p50_us": 107483.5,
+        "p95_us": 133690.2,
+        "p99_us": 163776.4,
+        "p999_us": 171394.7
+      },
+      "metrics": {
+        "avg_batch_size": 60.0,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 106307.52036458347,
+        "workers": 64.0
+      }
+    },
+    {
+      "prototype": "proto-b",
+      "engine_or_variant": "RouteD-Volatile",
+      "workload": "workers_64_branches_1",
+      "durability": "Volatile",
+      "stats": {
+        "count": 9600,
+        "total_ms": 153.7648,
+        "ops_per_sec": 62433.0145781089,
+        "mean_us": 1003.0567916666666,
+        "p50_us": 821.8,
+        "p95_us": 1903.0,
+        "p99_us": 4197.9,
+        "p999_us": 5267.5
+      },
+      "metrics": {
+        "avg_batch_size": 57.83132530120482,
+        "conflict_rate": 0.0,
+        "mean_queue_wait_us": 979.8043020833306,
+        "workers": 64.0
+      }
+    }
+  ]
+}

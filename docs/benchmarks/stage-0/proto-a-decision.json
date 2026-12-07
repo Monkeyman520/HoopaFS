@@ -1,0 +1,1871 @@
+{
+  "title": "Stage 0A Prototype A: 4-Way Metadata Engine Comparison",
+  "host_os": "windows",
+  "host_arch": "x86_64",
+  "cpu_threads": 8,
+  "tier": "Decision",
+  "seed": 20261207,
+  "command": "D:\\HoopaFS\\prototypes\\target\\release\\proto_meta_bench.exe --tier decision --seed 20261207 --out docs/benchmarks/stage-0",
+  "records": [
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-Mem",
+      "workload": "populate_files",
+      "durability": "Volatile",
+      "stats": {
+        "count": 10000,
+        "total_ms": 26.127399999999998,
+        "ops_per_sec": 382739.9588171805,
+        "mean_us": 26127.4,
+        "p50_us": 26127.4,
+        "p95_us": 26127.4,
+        "p99_us": 26127.4,
+        "p999_us": 26127.4
+      },
+      "metrics": {
+        "bytes_written": 2140855.0,
+        "mem_bytes_per_inode": 341.8752
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-Mem",
+      "workload": "point_lookup_depth1",
+      "durability": "Volatile",
+      "stats": {
+        "count": 20000,
+        "total_ms": 48.0911,
+        "ops_per_sec": 415877.36608228966,
+        "mean_us": 2.099225,
+        "p50_us": 1.6,
+        "p95_us": 4.0,
+        "p99_us": 7.9,
+        "p999_us": 15.0
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-Mem",
+      "workload": "readdir_200",
+      "durability": "Volatile",
+      "stats": {
+        "count": 200,
+        "total_ms": 2926.7690000000002,
+        "ops_per_sec": 68.33474045953062,
+        "mean_us": 14617.416,
+        "p50_us": 13838.1,
+        "p95_us": 21724.5,
+        "p99_us": 24569.4,
+        "p999_us": 26772.7
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-Mem",
+      "workload": "single_create_tx",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 11.9815,
+        "ops_per_sec": 166924.00784542836,
+        "mean_us": 5.348649999999999,
+        "p50_us": 4.9,
+        "p95_us": 6.8,
+        "p99_us": 8.3,
+        "p999_us": 81.0
+      },
+      "metrics": {
+        "bytes_per_create_tx": 276.492
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-Mem",
+      "workload": "point_lookup_depth1",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 7.039,
+        "ops_per_sec": 284131.2686461145,
+        "mean_us": 3.18055,
+        "p50_us": 2.7,
+        "p95_us": 6.3,
+        "p99_us": 8.4,
+        "p999_us": 11.0
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 1.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-Mem",
+      "workload": "point_lookup_depth4",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 13.9372,
+        "ops_per_sec": 143500.84665499526,
+        "mean_us": 6.5996999999999995,
+        "p50_us": 5.4,
+        "p95_us": 11.2,
+        "p99_us": 16.5,
+        "p999_us": 80.8
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 1.9799971586873137
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-Mem",
+      "workload": "point_lookup_depth16",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 66.19229999999999,
+        "ops_per_sec": 30214.994795467148,
+        "mean_us": 32.615,
+        "p50_us": 31.1,
+        "p95_us": 40.7,
+        "p99_us": 64.1,
+        "p999_us": 345.2
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 9.403651086802101
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-Mem",
+      "workload": "point_lookup_depth64",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 206.0861,
+        "ops_per_sec": 9704.681684014595,
+        "mean_us": 102.35345,
+        "p50_us": 77.3,
+        "p95_us": 154.5,
+        "p99_us": 276.6,
+        "p999_us": 880.4
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 29.277752521665008
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-Mem",
+      "workload": "snapshot_create",
+      "durability": "Volatile",
+      "stats": {
+        "count": 63,
+        "total_ms": 295.1411,
+        "ops_per_sec": 213.45722435811211,
+        "mean_us": 1.9412698412698413,
+        "p50_us": 1.3,
+        "p95_us": 5.2,
+        "p99_us": 10.0,
+        "p999_us": 16.8
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-Mem",
+      "workload": "populate_files",
+      "durability": "Volatile",
+      "stats": {
+        "count": 10000,
+        "total_ms": 57.0458,
+        "ops_per_sec": 175297.74321685382,
+        "mean_us": 57045.8,
+        "p50_us": 57045.8,
+        "p95_us": 57045.8,
+        "p99_us": 57045.8,
+        "p999_us": 57045.8
+      },
+      "metrics": {
+        "bytes_written": 2468798.0,
+        "mem_bytes_per_inode": 374.4815
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-Mem",
+      "workload": "point_lookup_depth1",
+      "durability": "Volatile",
+      "stats": {
+        "count": 20000,
+        "total_ms": 25.056700000000003,
+        "ops_per_sec": 798189.7057473649,
+        "mean_us": 0.97962,
+        "p50_us": 0.9,
+        "p95_us": 1.4,
+        "p99_us": 2.2,
+        "p999_us": 4.5
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-Mem",
+      "workload": "readdir_200",
+      "durability": "Volatile",
+      "stats": {
+        "count": 200,
+        "total_ms": 1668.2606,
+        "ops_per_sec": 119.88534645006901,
+        "mean_us": 8331.3225,
+        "p50_us": 7894.4,
+        "p95_us": 11664.7,
+        "p99_us": 14335.2,
+        "p999_us": 15650.5
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-Mem",
+      "workload": "single_create_tx",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 10.5083,
+        "ops_per_sec": 190325.74250830297,
+        "mean_us": 4.81745,
+        "p50_us": 4.4,
+        "p95_us": 5.7,
+        "p99_us": 7.2,
+        "p999_us": 114.2
+      },
+      "metrics": {
+        "bytes_per_create_tx": 359.476
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-Mem",
+      "workload": "point_lookup_depth1",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 2.4492,
+        "ops_per_sec": 816593.1732810714,
+        "mean_us": 0.9765499999999999,
+        "p50_us": 0.9,
+        "p95_us": 1.4,
+        "p99_us": 1.8,
+        "p999_us": 3.7
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 1.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-Mem",
+      "workload": "point_lookup_depth4",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 11.7029,
+        "ops_per_sec": 170897.81165352176,
+        "mean_us": 5.58485,
+        "p50_us": 5.2,
+        "p95_us": 8.5,
+        "p99_us": 9.5,
+        "p999_us": 16.6
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 4.778254123795525
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-Mem",
+      "workload": "point_lookup_depth16",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 48.3712,
+        "ops_per_sec": 41346.917173855516,
+        "mean_us": 23.892049999999998,
+        "p50_us": 21.7,
+        "p95_us": 37.0,
+        "p99_us": 50.9,
+        "p999_us": 92.6
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 19.74979585170668
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-Mem",
+      "workload": "point_lookup_depth64",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 186.76999999999998,
+        "ops_per_sec": 10708.357873320127,
+        "mean_us": 93.0403,
+        "p50_us": 85.9,
+        "p95_us": 139.5,
+        "p99_us": 174.0,
+        "p999_us": 306.4
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 76.25755348685284
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-Mem",
+      "workload": "snapshot_create",
+      "durability": "Volatile",
+      "stats": {
+        "count": 63,
+        "total_ms": 249.96470000000002,
+        "ops_per_sec": 252.0355874249444,
+        "mean_us": 2.5968253968253965,
+        "p50_us": 2.6,
+        "p95_us": 3.4,
+        "p99_us": 5.3,
+        "p999_us": 7.2
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-Mem",
+      "workload": "populate_files",
+      "durability": "Volatile",
+      "stats": {
+        "count": 10000,
+        "total_ms": 377.853,
+        "ops_per_sec": 26465.318523341088,
+        "mean_us": 377853.0,
+        "p50_us": 377853.0,
+        "p95_us": 377853.0,
+        "p99_us": 377853.0,
+        "p999_us": 377853.0
+      },
+      "metrics": {
+        "bytes_written": 59673948.0,
+        "mem_bytes_per_inode": 6365.7867
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-Mem",
+      "workload": "point_lookup_depth1",
+      "durability": "Volatile",
+      "stats": {
+        "count": 20000,
+        "total_ms": 287.6783,
+        "ops_per_sec": 69522.10159751361,
+        "mean_us": 14.06991,
+        "p50_us": 11.8,
+        "p95_us": 22.7,
+        "p99_us": 33.4,
+        "p999_us": 92.3
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-Mem",
+      "workload": "readdir_200",
+      "durability": "Volatile",
+      "stats": {
+        "count": 200,
+        "total_ms": 1180.4793,
+        "ops_per_sec": 169.42270821690818,
+        "mean_us": 5893.998,
+        "p50_us": 5459.3,
+        "p95_us": 8410.0,
+        "p99_us": 9787.2,
+        "p999_us": 13150.9
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-Mem",
+      "workload": "single_create_tx",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 160.5841,
+        "ops_per_sec": 12454.533169846827,
+        "mean_us": 79.62110000000001,
+        "p50_us": 67.4,
+        "p95_us": 141.8,
+        "p99_us": 239.2,
+        "p999_us": 487.0
+      },
+      "metrics": {
+        "bytes_per_create_tx": 6701.2485
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-Mem",
+      "workload": "point_lookup_depth1",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 25.4854,
+        "ops_per_sec": 78476.30407998305,
+        "mean_us": 12.48695,
+        "p50_us": 11.8,
+        "p95_us": 18.8,
+        "p99_us": 22.8,
+        "p999_us": 47.5
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 1.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-Mem",
+      "workload": "point_lookup_depth4",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 32.3431,
+        "ops_per_sec": 61836.99150668922,
+        "mean_us": 15.81875,
+        "p50_us": 12.8,
+        "p95_us": 23.7,
+        "p99_us": 32.2,
+        "p999_us": 133.4
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 1.2690834752446498
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-Mem",
+      "workload": "point_lookup_depth16",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 24.953,
+        "ops_per_sec": 80150.683284575,
+        "mean_us": 12.221549999999999,
+        "p50_us": 11.8,
+        "p95_us": 15.1,
+        "p99_us": 19.8,
+        "p999_us": 36.6
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 0.9791096078539084
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-Mem",
+      "workload": "point_lookup_depth64",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 25.966800000000003,
+        "ops_per_sec": 77021.42736109185,
+        "mean_us": 12.69225,
+        "p50_us": 11.8,
+        "p95_us": 19.4,
+        "p99_us": 23.4,
+        "p999_us": 38.1
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 1.018889246392052
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-Mem",
+      "workload": "snapshot_create",
+      "durability": "Volatile",
+      "stats": {
+        "count": 63,
+        "total_ms": 110.7037,
+        "ops_per_sec": 569.0866700932309,
+        "mean_us": 1.6650793650793652,
+        "p50_us": 1.3,
+        "p95_us": 2.3,
+        "p99_us": 4.5,
+        "p999_us": 14.4
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree-Volatile",
+      "workload": "populate_files",
+      "durability": "Volatile",
+      "stats": {
+        "count": 10000,
+        "total_ms": 95.7069,
+        "ops_per_sec": 104485.67449159884,
+        "mean_us": 95706.9,
+        "p50_us": 95706.9,
+        "p95_us": 95706.9,
+        "p99_us": 95706.9,
+        "p999_us": 95706.9
+      },
+      "metrics": {
+        "bytes_written": 0.0,
+        "mem_bytes_per_inode": 264.0448
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree-Volatile",
+      "workload": "point_lookup_depth1",
+      "durability": "Volatile",
+      "stats": {
+        "count": 20000,
+        "total_ms": 14.0526,
+        "ops_per_sec": 1423224.172039338,
+        "mean_us": 0.46234,
+        "p50_us": 0.4,
+        "p95_us": 0.8,
+        "p99_us": 1.5,
+        "p999_us": 4.0
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree-Volatile",
+      "workload": "readdir_200",
+      "durability": "Volatile",
+      "stats": {
+        "count": 200,
+        "total_ms": 679.4050000000001,
+        "ops_per_sec": 294.3752253810319,
+        "mean_us": 3389.8405,
+        "p50_us": 3086.3,
+        "p95_us": 5019.7,
+        "p99_us": 8868.1,
+        "p999_us": 10381.8
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree-Volatile",
+      "workload": "single_create_tx",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 24.2787,
+        "ops_per_sec": 82376.73351538592,
+        "mean_us": 11.5983,
+        "p50_us": 10.8,
+        "p95_us": 16.9,
+        "p99_us": 24.1,
+        "p999_us": 56.4
+      },
+      "metrics": {
+        "bytes_per_create_tx": 0.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree-Volatile",
+      "workload": "point_lookup_depth1",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 1.3948,
+        "ops_per_sec": 1433897.3329509606,
+        "mean_us": 0.4863,
+        "p50_us": 0.4,
+        "p95_us": 0.9,
+        "p99_us": 1.5,
+        "p999_us": 2.1
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 1.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree-Volatile",
+      "workload": "point_lookup_depth4",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 1.13,
+        "ops_per_sec": 1769911.504424779,
+        "mean_us": 0.3531,
+        "p50_us": 0.3,
+        "p95_us": 0.5,
+        "p99_us": 0.7,
+        "p999_us": 1.0
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 0.8101519931172927
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree-Volatile",
+      "workload": "point_lookup_depth16",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 1.1116,
+        "ops_per_sec": 1799208.3483267364,
+        "mean_us": 0.3459,
+        "p50_us": 0.3,
+        "p95_us": 0.5,
+        "p99_us": 0.7,
+        "p999_us": 1.5
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 0.7969601376541439
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree-Volatile",
+      "workload": "point_lookup_depth64",
+      "durability": "Volatile",
+      "stats": {
+        "count": 2000,
+        "total_ms": 1.147,
+        "ops_per_sec": 1743679.1630340018,
+        "mean_us": 0.36305,
+        "p50_us": 0.3,
+        "p95_us": 0.5,
+        "p99_us": 0.7,
+        "p999_us": 1.0
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 0.8223401204473759
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree-Volatile",
+      "workload": "snapshot_create",
+      "durability": "Volatile",
+      "stats": {
+        "count": 63,
+        "total_ms": 5.2307999999999995,
+        "ops_per_sec": 12044.046799724707,
+        "mean_us": 0.16825396825396827,
+        "p50_us": 0.1,
+        "p95_us": 0.6,
+        "p99_us": 1.3,
+        "p999_us": 1.8
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-NORMAL",
+      "workload": "populate_files",
+      "durability": "Writeback",
+      "stats": {
+        "count": 10000,
+        "total_ms": 71.4781,
+        "ops_per_sec": 139902.99126585625,
+        "mean_us": 71478.1,
+        "p50_us": 71478.1,
+        "p95_us": 71478.1,
+        "p99_us": 71478.1,
+        "p999_us": 71478.1
+      },
+      "metrics": {
+        "bytes_written": 6807080.0,
+        "mem_bytes_per_inode": 0.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-NORMAL",
+      "workload": "point_lookup_depth1",
+      "durability": "Writeback",
+      "stats": {
+        "count": 20000,
+        "total_ms": 343.7784,
+        "ops_per_sec": 58177.01170288768,
+        "mean_us": 16.789395,
+        "p50_us": 14.8,
+        "p95_us": 30.0,
+        "p99_us": 59.6,
+        "p999_us": 158.4
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-NORMAL",
+      "workload": "readdir_200",
+      "durability": "Writeback",
+      "stats": {
+        "count": 200,
+        "total_ms": 3951.9503,
+        "ops_per_sec": 50.607923890135964,
+        "mean_us": 19751.283,
+        "p50_us": 19257.8,
+        "p95_us": 26586.1,
+        "p99_us": 33880.9,
+        "p999_us": 43984.6
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-NORMAL",
+      "workload": "single_create_tx",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 323.7298,
+        "ops_per_sec": 6177.991646119696,
+        "mean_us": 159.78615,
+        "p50_us": 100.7,
+        "p95_us": 198.3,
+        "p99_us": 1164.5,
+        "p999_us": 8392.5
+      },
+      "metrics": {
+        "bytes_per_create_tx": 757.844
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-NORMAL",
+      "workload": "point_lookup_depth1",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 31.355,
+        "ops_per_sec": 63785.680114814226,
+        "mean_us": 15.3218,
+        "p50_us": 14.4,
+        "p95_us": 26.9,
+        "p99_us": 38.3,
+        "p999_us": 86.3
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 1.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-NORMAL",
+      "workload": "point_lookup_depth4",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 88.182,
+        "ops_per_sec": 22680.365607493593,
+        "mean_us": 43.7142,
+        "p50_us": 39.4,
+        "p95_us": 61.5,
+        "p99_us": 108.1,
+        "p999_us": 280.0
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 2.812374421942274
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-NORMAL",
+      "workload": "point_lookup_depth16",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 346.5976,
+        "ops_per_sec": 5770.380406557922,
+        "mean_us": 172.77445,
+        "p50_us": 152.3,
+        "p95_us": 254.5,
+        "p99_us": 350.5,
+        "p999_us": 527.3
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 11.053981821081168
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-NORMAL",
+      "workload": "point_lookup_depth64",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 1663.8428,
+        "ops_per_sec": 1202.0366347109236,
+        "mean_us": 830.44965,
+        "p50_us": 661.6,
+        "p95_us": 1570.6,
+        "p99_us": 2486.0,
+        "p999_us": 4765.5
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 53.0646723010684
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-NORMAL",
+      "workload": "snapshot_create",
+      "durability": "Writeback",
+      "stats": {
+        "count": 63,
+        "total_ms": 2156.5993,
+        "ops_per_sec": 29.21265902293486,
+        "mean_us": 50.006349206349206,
+        "p50_us": 43.9,
+        "p95_us": 99.7,
+        "p99_us": 114.8,
+        "p999_us": 148.0
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Writeback",
+      "workload": "populate_files",
+      "durability": "Writeback",
+      "stats": {
+        "count": 10000,
+        "total_ms": 165.6671,
+        "ops_per_sec": 60362.01514965856,
+        "mean_us": 165667.1,
+        "p50_us": 165667.1,
+        "p95_us": 165667.1,
+        "p99_us": 165667.1,
+        "p999_us": 165667.1
+      },
+      "metrics": {
+        "bytes_written": 2350712.0,
+        "mem_bytes_per_inode": 264.0448
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Writeback",
+      "workload": "point_lookup_depth1",
+      "durability": "Writeback",
+      "stats": {
+        "count": 20000,
+        "total_ms": 17.936,
+        "ops_per_sec": 1115075.8251561106,
+        "mean_us": 0.622245,
+        "p50_us": 0.4,
+        "p95_us": 1.6,
+        "p99_us": 4.9,
+        "p999_us": 8.7
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Writeback",
+      "workload": "readdir_200",
+      "durability": "Writeback",
+      "stats": {
+        "count": 200,
+        "total_ms": 711.5359,
+        "ops_per_sec": 281.0820929766158,
+        "mean_us": 3550.168,
+        "p50_us": 3157.8,
+        "p95_us": 5764.3,
+        "p99_us": 7446.9,
+        "p999_us": 8358.4
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Writeback",
+      "workload": "single_create_tx",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 46.489200000000004,
+        "ops_per_sec": 43020.74460304759,
+        "mean_us": 22.716900000000003,
+        "p50_us": 11.9,
+        "p95_us": 19.8,
+        "p99_us": 51.9,
+        "p999_us": 160.0
+      },
+      "metrics": {
+        "bytes_per_create_tx": 1376.671
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Writeback",
+      "workload": "point_lookup_depth1",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 2.5396,
+        "ops_per_sec": 787525.5945818239,
+        "mean_us": 0.9923500000000001,
+        "p50_us": 0.7,
+        "p95_us": 2.6,
+        "p99_us": 5.5,
+        "p999_us": 9.2
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 1.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Writeback",
+      "workload": "point_lookup_depth4",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 1.4234,
+        "ops_per_sec": 1405086.412814388,
+        "mean_us": 0.4635,
+        "p50_us": 0.4,
+        "p95_us": 0.8,
+        "p99_us": 1.1,
+        "p999_us": 1.5
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 0.5604819656638841
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Writeback",
+      "workload": "point_lookup_depth16",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 1.3416000000000001,
+        "ops_per_sec": 1490757.304710793,
+        "mean_us": 0.4228,
+        "p50_us": 0.4,
+        "p95_us": 0.7,
+        "p99_us": 0.9,
+        "p999_us": 1.2
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 0.5282721688454874
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Writeback",
+      "workload": "point_lookup_depth64",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 1.2006000000000001,
+        "ops_per_sec": 1665833.7497917707,
+        "mean_us": 0.38315,
+        "p50_us": 0.4,
+        "p95_us": 0.6,
+        "p99_us": 0.8,
+        "p999_us": 1.1
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 0.47275161442746894
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Writeback",
+      "workload": "snapshot_create",
+      "durability": "Writeback",
+      "stats": {
+        "count": 63,
+        "total_ms": 7.2278,
+        "ops_per_sec": 8716.34522261269,
+        "mean_us": 0.46507936507936504,
+        "p50_us": 0.3,
+        "p95_us": 1.2,
+        "p99_us": 3.0,
+        "p999_us": 4.3
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Writeback",
+      "workload": "wal_recovery_reopen",
+      "durability": "Writeback",
+      "stats": {
+        "count": 1,
+        "total_ms": 117.5438,
+        "ops_per_sec": 8.507467003789225,
+        "mean_us": 117543.8,
+        "p50_us": 117543.8,
+        "p95_us": 117543.8,
+        "p99_us": 117543.8,
+        "p999_us": 117543.8
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-redb",
+      "workload": "populate_files",
+      "durability": "Durable",
+      "stats": {
+        "count": 10000,
+        "total_ms": 141.9814,
+        "ops_per_sec": 70431.76077993315,
+        "mean_us": 141981.4,
+        "p50_us": 141981.4,
+        "p95_us": 141981.4,
+        "p99_us": 141981.4,
+        "p999_us": 141981.4
+      },
+      "metrics": {
+        "bytes_written": 8957952.0,
+        "mem_bytes_per_inode": 0.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-redb",
+      "workload": "point_lookup_depth1",
+      "durability": "Durable",
+      "stats": {
+        "count": 20000,
+        "total_ms": 109.8896,
+        "ops_per_sec": 182000.8444839184,
+        "mean_us": 5.1805699999999995,
+        "p50_us": 4.4,
+        "p95_us": 7.5,
+        "p99_us": 9.5,
+        "p999_us": 27.2
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-redb",
+      "workload": "readdir_200",
+      "durability": "Durable",
+      "stats": {
+        "count": 200,
+        "total_ms": 2263.4710999999998,
+        "ops_per_sec": 88.35986463445458,
+        "mean_us": 11307.9585,
+        "p50_us": 10596.2,
+        "p95_us": 16204.8,
+        "p99_us": 21039.2,
+        "p999_us": 28657.0
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-redb",
+      "workload": "single_create_tx",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 3137.1408,
+        "ops_per_sec": 637.523186718301,
+        "mean_us": 1563.4103,
+        "p50_us": 1359.4,
+        "p95_us": 2490.1,
+        "p99_us": 4375.6,
+        "p999_us": 5455.2
+      },
+      "metrics": {
+        "bytes_per_create_tx": 0.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-redb",
+      "workload": "point_lookup_depth1",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 8.0928,
+        "ops_per_sec": 247133.25425069194,
+        "mean_us": 3.8223499999999997,
+        "p50_us": 3.2,
+        "p95_us": 6.0,
+        "p99_us": 8.2,
+        "p999_us": 21.3
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 1.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-redb",
+      "workload": "point_lookup_depth4",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 27.164399999999997,
+        "ops_per_sec": 73625.77491128094,
+        "mean_us": 13.345600000000001,
+        "p50_us": 12.4,
+        "p95_us": 19.9,
+        "p99_us": 30.3,
+        "p999_us": 55.0
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 3.356613285883748
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-redb",
+      "workload": "point_lookup_depth16",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 109.62610000000001,
+        "ops_per_sec": 18243.830620627752,
+        "mean_us": 54.50515,
+        "p50_us": 47.3,
+        "p95_us": 79.0,
+        "p99_us": 103.7,
+        "p999_us": 221.4
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 13.54612742190589
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-redb",
+      "workload": "point_lookup_depth64",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 470.0017,
+        "ops_per_sec": 4255.303757411941,
+        "mean_us": 234.48085,
+        "p50_us": 205.6,
+        "p95_us": 360.8,
+        "p99_us": 511.7,
+        "p999_us": 740.5
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 58.076524812178725
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-redb",
+      "workload": "snapshot_create",
+      "durability": "Durable",
+      "stats": {
+        "count": 63,
+        "total_ms": 899.9757000000001,
+        "ops_per_sec": 70.00189005103138,
+        "mean_us": 1436.2396825396827,
+        "p50_us": 1332.3,
+        "p95_us": 1943.2,
+        "p99_us": 2000.1,
+        "p999_us": 4492.1
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-FULL",
+      "workload": "populate_files",
+      "durability": "Durable",
+      "stats": {
+        "count": 10000,
+        "total_ms": 115.9901,
+        "ops_per_sec": 86214.25449240927,
+        "mean_us": 115990.1,
+        "p50_us": 115990.1,
+        "p95_us": 115990.1,
+        "p99_us": 115990.1,
+        "p999_us": 115990.1
+      },
+      "metrics": {
+        "bytes_written": 6807080.0,
+        "mem_bytes_per_inode": 0.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-FULL",
+      "workload": "point_lookup_depth1",
+      "durability": "Durable",
+      "stats": {
+        "count": 20000,
+        "total_ms": 291.0222,
+        "ops_per_sec": 68723.2795298778,
+        "mean_us": 14.223575,
+        "p50_us": 12.1,
+        "p95_us": 28.1,
+        "p99_us": 48.6,
+        "p999_us": 127.4
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-FULL",
+      "workload": "readdir_200",
+      "durability": "Durable",
+      "stats": {
+        "count": 200,
+        "total_ms": 3267.4347,
+        "ops_per_sec": 61.210098552237326,
+        "mean_us": 16330.2525,
+        "p50_us": 15826.3,
+        "p95_us": 21390.8,
+        "p99_us": 23798.8,
+        "p999_us": 28498.2
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-FULL",
+      "workload": "single_create_tx",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 2972.0235000000002,
+        "ops_per_sec": 672.9421890506585,
+        "mean_us": 1478.70335,
+        "p50_us": 1318.9,
+        "p95_us": 2254.1,
+        "p99_us": 4520.2,
+        "p999_us": 12227.9
+      },
+      "metrics": {
+        "bytes_per_create_tx": 757.844
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-FULL",
+      "workload": "point_lookup_depth1",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 23.6907,
+        "ops_per_sec": 84421.31300468117,
+        "mean_us": 11.5954,
+        "p50_us": 10.7,
+        "p95_us": 19.6,
+        "p99_us": 30.7,
+        "p999_us": 55.2
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 1.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-FULL",
+      "workload": "point_lookup_depth4",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 70.2333,
+        "ops_per_sec": 28476.52039701965,
+        "mean_us": 34.82405,
+        "p50_us": 32.0,
+        "p95_us": 52.3,
+        "p99_us": 75.6,
+        "p999_us": 197.8
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 2.9645937013258368
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-FULL",
+      "workload": "point_lookup_depth16",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 273.9245,
+        "ops_per_sec": 7301.281922573556,
+        "mean_us": 136.57014999999998,
+        "p50_us": 125.5,
+        "p95_us": 206.6,
+        "p99_us": 283.6,
+        "p999_us": 425.5
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 11.562532977075394
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-FULL",
+      "workload": "point_lookup_depth64",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 1216.617,
+        "ops_per_sec": 1643.9027237002276,
+        "mean_us": 607.5763499999999,
+        "p50_us": 544.3,
+        "p95_us": 914.8,
+        "p99_us": 1306.9,
+        "p999_us": 1790.5
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 51.3542022819081
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "A:MVCC-SQLite-FULL",
+      "workload": "snapshot_create",
+      "durability": "Durable",
+      "stats": {
+        "count": 63,
+        "total_ms": 1846.9839000000002,
+        "ops_per_sec": 34.109663868753806,
+        "mean_us": 1323.926984126984,
+        "p50_us": 1242.9,
+        "p95_us": 1743.7,
+        "p99_us": 1947.2,
+        "p999_us": 4424.6
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-redb",
+      "workload": "populate_files",
+      "durability": "Durable",
+      "stats": {
+        "count": 10000,
+        "total_ms": 920.5824,
+        "ops_per_sec": 10862.688663176701,
+        "mean_us": 920582.4,
+        "p50_us": 920582.4,
+        "p95_us": 920582.4,
+        "p99_us": 920582.4,
+        "p999_us": 920582.4
+      },
+      "metrics": {
+        "bytes_written": 135278592.0,
+        "mem_bytes_per_inode": 0.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-redb",
+      "workload": "point_lookup_depth1",
+      "durability": "Durable",
+      "stats": {
+        "count": 20000,
+        "total_ms": 351.7326,
+        "ops_per_sec": 56861.3770802024,
+        "mean_us": 17.301445,
+        "p50_us": 15.3,
+        "p95_us": 28.1,
+        "p99_us": 39.9,
+        "p999_us": 88.3
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-redb",
+      "workload": "readdir_200",
+      "durability": "Durable",
+      "stats": {
+        "count": 200,
+        "total_ms": 1299.51,
+        "ops_per_sec": 153.9041638771537,
+        "mean_us": 6491.117,
+        "p50_us": 5852.3,
+        "p95_us": 9590.1,
+        "p99_us": 11992.3,
+        "p999_us": 14209.9
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-redb",
+      "workload": "single_create_tx",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 3484.4896,
+        "ops_per_sec": 573.9721536261724,
+        "mean_us": 1737.15355,
+        "p50_us": 1523.3,
+        "p95_us": 2988.1,
+        "p99_us": 4716.7,
+        "p999_us": 5868.8
+      },
+      "metrics": {
+        "bytes_per_create_tx": 0.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-redb",
+      "workload": "point_lookup_depth1",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 36.818999999999996,
+        "ops_per_sec": 54319.780548086586,
+        "mean_us": 18.109849999999998,
+        "p50_us": 15.9,
+        "p95_us": 31.0,
+        "p99_us": 45.5,
+        "p999_us": 59.9
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 1.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-redb",
+      "workload": "point_lookup_depth4",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 31.8535,
+        "ops_per_sec": 62787.44878898708,
+        "mean_us": 15.67515,
+        "p50_us": 13.9,
+        "p95_us": 25.0,
+        "p99_us": 37.9,
+        "p999_us": 92.4
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 0.8651375648442381
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-redb",
+      "workload": "point_lookup_depth16",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 33.2019,
+        "ops_per_sec": 60237.516527668595,
+        "mean_us": 16.340700000000002,
+        "p50_us": 14.6,
+        "p95_us": 25.4,
+        "p99_us": 34.8,
+        "p999_us": 51.0
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 0.9017599608897581
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-redb",
+      "workload": "point_lookup_depth64",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 39.2118,
+        "ops_per_sec": 51005.05460091095,
+        "mean_us": 19.30705,
+        "p50_us": 16.4,
+        "p95_us": 29.6,
+        "p99_us": 42.4,
+        "p999_us": 112.7
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 1.0649881854477308
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "B:CoWTree-redb",
+      "workload": "snapshot_create",
+      "durability": "Durable",
+      "stats": {
+        "count": 63,
+        "total_ms": 448.27099999999996,
+        "ops_per_sec": 140.53998585676968,
+        "mean_us": 1525.8222222222223,
+        "p50_us": 1418.0,
+        "p95_us": 2093.7,
+        "p99_us": 3163.7,
+        "p999_us": 4333.8
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-redb",
+      "workload": "populate_files",
+      "durability": "Durable",
+      "stats": {
+        "count": 10000,
+        "total_ms": 130.0367,
+        "ops_per_sec": 76901.3670756025,
+        "mean_us": 130036.7,
+        "p50_us": 130036.7,
+        "p95_us": 130036.7,
+        "p99_us": 130036.7,
+        "p999_us": 130036.7
+      },
+      "metrics": {
+        "bytes_written": 8957952.0,
+        "mem_bytes_per_inode": 0.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-redb",
+      "workload": "point_lookup_depth1",
+      "durability": "Durable",
+      "stats": {
+        "count": 20000,
+        "total_ms": 44.151,
+        "ops_per_sec": 452990.87223392446,
+        "mean_us": 1.95335,
+        "p50_us": 1.6,
+        "p95_us": 2.9,
+        "p99_us": 6.1,
+        "p999_us": 17.4
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-redb",
+      "workload": "readdir_200",
+      "durability": "Durable",
+      "stats": {
+        "count": 200,
+        "total_ms": 1252.1352000000002,
+        "ops_per_sec": 159.72716045359957,
+        "mean_us": 6254.731,
+        "p50_us": 5681.5,
+        "p95_us": 8811.3,
+        "p99_us": 10825.7,
+        "p999_us": 40144.7
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-redb",
+      "workload": "single_create_tx",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 3082.5789,
+        "ops_per_sec": 648.8073995445826,
+        "mean_us": 1536.7535,
+        "p50_us": 1331.8,
+        "p95_us": 2459.0,
+        "p99_us": 4585.8,
+        "p999_us": 5759.2
+      },
+      "metrics": {
+        "bytes_per_create_tx": 0.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-redb",
+      "workload": "point_lookup_depth1",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 4.6995,
+        "ops_per_sec": 425577.18906266626,
+        "mean_us": 2.07885,
+        "p50_us": 1.6,
+        "p95_us": 3.5,
+        "p99_us": 6.8,
+        "p999_us": 18.3
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 1.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-redb",
+      "workload": "point_lookup_depth4",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 32.6771,
+        "ops_per_sec": 61204.941686991806,
+        "mean_us": 16.0697,
+        "p50_us": 14.1,
+        "p95_us": 24.9,
+        "p99_us": 38.0,
+        "p999_us": 62.9
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 6.953314182359826
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-redb",
+      "workload": "point_lookup_depth16",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 148.53,
+        "ops_per_sec": 13465.293206759578,
+        "mean_us": 73.89595,
+        "p50_us": 62.9,
+        "p95_us": 121.1,
+        "p99_us": 160.5,
+        "p999_us": 319.8
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 31.60548994573891
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-redb",
+      "workload": "point_lookup_depth64",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 633.3507000000001,
+        "ops_per_sec": 3157.8081464187217,
+        "mean_us": 315.9827,
+        "p50_us": 265.3,
+        "p95_us": 502.0,
+        "p99_us": 691.9,
+        "p999_us": 1053.5
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 134.769805298436
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "C:MutableHead-redb",
+      "workload": "snapshot_create",
+      "durability": "Durable",
+      "stats": {
+        "count": 63,
+        "total_ms": 1124.2369,
+        "ops_per_sec": 56.038011205645354,
+        "mean_us": 1653.5587301587302,
+        "p50_us": 1504.9,
+        "p95_us": 3081.8,
+        "p99_us": 4628.0,
+        "p999_us": 4628.1
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Durable",
+      "workload": "populate_files",
+      "durability": "Durable",
+      "stats": {
+        "count": 10000,
+        "total_ms": 150.5128,
+        "ops_per_sec": 66439.53205308784,
+        "mean_us": 150512.8,
+        "p50_us": 150512.8,
+        "p95_us": 150512.8,
+        "p99_us": 150512.8,
+        "p999_us": 150512.8
+      },
+      "metrics": {
+        "bytes_written": 2350712.0,
+        "mem_bytes_per_inode": 264.0448
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Durable",
+      "workload": "point_lookup_depth1",
+      "durability": "Durable",
+      "stats": {
+        "count": 20000,
+        "total_ms": 10.9438,
+        "ops_per_sec": 1827518.7777554414,
+        "mean_us": 0.358785,
+        "p50_us": 0.3,
+        "p95_us": 0.7,
+        "p99_us": 1.1,
+        "p999_us": 2.5
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Durable",
+      "workload": "readdir_200",
+      "durability": "Durable",
+      "stats": {
+        "count": 200,
+        "total_ms": 611.5319999999999,
+        "ops_per_sec": 327.0474807532558,
+        "mean_us": 3051.9055,
+        "p50_us": 2792.0,
+        "p95_us": 4664.4,
+        "p99_us": 6062.8,
+        "p999_us": 7383.4
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Durable",
+      "workload": "single_create_tx",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 2356.4139,
+        "ops_per_sec": 848.747327453806,
+        "mean_us": 1173.565,
+        "p50_us": 1096.6,
+        "p95_us": 1567.4,
+        "p99_us": 2360.2,
+        "p999_us": 4723.1
+      },
+      "metrics": {
+        "bytes_per_create_tx": 1376.671
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Durable",
+      "workload": "point_lookup_depth1",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 1.5567,
+        "ops_per_sec": 1284769.0627609687,
+        "mean_us": 0.5977,
+        "p50_us": 0.4,
+        "p95_us": 1.1,
+        "p99_us": 3.9,
+        "p999_us": 17.1
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 1.0
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Durable",
+      "workload": "point_lookup_depth4",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 1.1601000000000001,
+        "ops_per_sec": 1723989.31126627,
+        "mean_us": 0.42025,
+        "p50_us": 0.3,
+        "p95_us": 0.9,
+        "p99_us": 1.5,
+        "p999_us": 2.6
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 0.7452302948545
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Durable",
+      "workload": "point_lookup_depth16",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 1.3941,
+        "ops_per_sec": 1434617.315831002,
+        "mean_us": 0.506,
+        "p50_us": 0.4,
+        "p95_us": 1.1,
+        "p99_us": 1.7,
+        "p999_us": 4.1
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 0.8955482751975332
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Durable",
+      "workload": "point_lookup_depth64",
+      "durability": "Durable",
+      "stats": {
+        "count": 2000,
+        "total_ms": 1.6586,
+        "ops_per_sec": 1205836.247437598,
+        "mean_us": 0.6255,
+        "p50_us": 0.4,
+        "p95_us": 1.3,
+        "p99_us": 2.2,
+        "p999_us": 16.3
+      },
+      "metrics": {
+        "read_amp_vs_depth1": 1.0654589837476713
+      }
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Durable",
+      "workload": "snapshot_create",
+      "durability": "Durable",
+      "stats": {
+        "count": 63,
+        "total_ms": 217.1806,
+        "ops_per_sec": 290.0811582618337,
+        "mean_us": 1095.893650793651,
+        "p50_us": 1030.3,
+        "p95_us": 1265.5,
+        "p99_us": 1373.9,
+        "p999_us": 4135.4
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-a",
+      "engine_or_variant": "D:ArcTree+WAL-Durable",
+      "workload": "wal_recovery_reopen",
+      "durability": "Durable",
+      "stats": {
+        "count": 1,
+        "total_ms": 94.1203,
+        "ops_per_sec": 10.624700516254197,
+        "mean_us": 94120.3,
+        "p50_us": 94120.3,
+        "p95_us": 94120.3,
+        "p99_us": 94120.3,
+        "p999_us": 94120.3
+      },
+      "metrics": {}
+    }
+  ]
+}

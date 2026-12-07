@@ -1,0 +1,670 @@
+{
+  "title": "Stage 0A Prototype C: Data Layout, Pack vs Directory & Single-File Live Image",
+  "host_os": "windows",
+  "host_arch": "x86_64",
+  "cpu_threads": 8,
+  "tier": "Decision",
+  "seed": 20261207,
+  "command": "D:\\HoopaFS\\prototypes\\target\\release\\proto_layout_bench.exe --tier decision --seed 20261207 --out docs/benchmarks/stage-0",
+  "records": [
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "Pack-16MiB",
+      "workload": "small_files_100000_write_compact",
+      "durability": "Writeback",
+      "stats": {
+        "count": 100000,
+        "total_ms": 324.95730000000003,
+        "ops_per_sec": 307732.7390398677,
+        "mean_us": 789.44075,
+        "p50_us": 583.0,
+        "p95_us": 2044.8,
+        "p99_us": 4221.4,
+        "p999_us": 11011.1
+      },
+      "metrics": {
+        "compact_ms": 47.7784,
+        "compact_temp_bytes": 8352013.0,
+        "fsync_calls": 0.0,
+        "host_inodes": 14.0,
+        "open_syscalls": 15.0,
+        "post_compact_disk_bytes": 210086630.0,
+        "pre_compact_disk_bytes": 218450160.0
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "Pack-16MiB",
+      "workload": "small_files_100000_write_compact",
+      "durability": "Durable",
+      "stats": {
+        "count": 100000,
+        "total_ms": 1160.2136,
+        "ops_per_sec": 86191.02551461213,
+        "mean_us": 2894.51775,
+        "p50_us": 2176.3,
+        "p95_us": 5345.0,
+        "p99_us": 8039.1,
+        "p999_us": 32794.1
+      },
+      "metrics": {
+        "compact_ms": 46.876599999999996,
+        "compact_temp_bytes": 8352013.0,
+        "fsync_calls": 414.0,
+        "host_inodes": 14.0,
+        "open_syscalls": 15.0,
+        "post_compact_disk_bytes": 210086630.0,
+        "pre_compact_disk_bytes": 218450160.0
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "Pack-64MiB",
+      "workload": "small_files_100000_write_compact",
+      "durability": "Writeback",
+      "stats": {
+        "count": 100000,
+        "total_ms": 296.7844,
+        "ops_per_sec": 336944.9337633649,
+        "mean_us": 739.516,
+        "p50_us": 544.5,
+        "p95_us": 2051.1,
+        "p99_us": 3043.9,
+        "p999_us": 5959.7
+      },
+      "metrics": {
+        "compact_ms": 196.7024,
+        "compact_temp_bytes": 33408208.0,
+        "fsync_calls": 0.0,
+        "host_inodes": 4.0,
+        "open_syscalls": 5.0,
+        "post_compact_disk_bytes": 184995884.0,
+        "pre_compact_disk_bytes": 218450160.0
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "Pack-64MiB",
+      "workload": "small_files_100000_write_compact",
+      "durability": "Durable",
+      "stats": {
+        "count": 100000,
+        "total_ms": 988.4634,
+        "ops_per_sec": 101167.12465023996,
+        "mean_us": 2466.64925,
+        "p50_us": 1924.4,
+        "p95_us": 5004.3,
+        "p99_us": 6990.9,
+        "p999_us": 9818.6
+      },
+      "metrics": {
+        "compact_ms": 178.8316,
+        "compact_temp_bytes": 33408208.0,
+        "fsync_calls": 404.0,
+        "host_inodes": 4.0,
+        "open_syscalls": 5.0,
+        "post_compact_disk_bytes": 184995884.0,
+        "pre_compact_disk_bytes": 218450160.0
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "Pack-256MiB",
+      "workload": "small_files_100000_write_compact",
+      "durability": "Writeback",
+      "stats": {
+        "count": 100000,
+        "total_ms": 317.6873,
+        "ops_per_sec": 314774.9374935668,
+        "mean_us": 789.9595,
+        "p50_us": 579.0,
+        "p95_us": 2127.3,
+        "p99_us": 3351.7,
+        "p999_us": 5230.4
+      },
+      "metrics": {
+        "compact_ms": 622.2929,
+        "compact_temp_bytes": 108750080.0,
+        "fsync_calls": 0.0,
+        "host_inodes": 2.0,
+        "open_syscalls": 3.0,
+        "post_compact_disk_bytes": 109550080.0,
+        "pre_compact_disk_bytes": 218450160.0
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "Pack-256MiB",
+      "workload": "small_files_100000_write_compact",
+      "durability": "Durable",
+      "stats": {
+        "count": 100000,
+        "total_ms": 1117.8535000000002,
+        "ops_per_sec": 89457.16053132186,
+        "mean_us": 2788.74375,
+        "p50_us": 2261.2,
+        "p95_us": 5252.4,
+        "p99_us": 7232.6,
+        "p999_us": 11524.5
+      },
+      "metrics": {
+        "compact_ms": 620.4266,
+        "compact_temp_bytes": 108750080.0,
+        "fsync_calls": 401.0,
+        "host_inodes": 2.0,
+        "open_syscalls": 3.0,
+        "post_compact_disk_bytes": 109550080.0,
+        "pre_compact_disk_bytes": 218450160.0
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "LocalDir-ST004",
+      "workload": "small_files_10000_write",
+      "durability": "Writeback",
+      "stats": {
+        "count": 10000,
+        "total_ms": 13796.7708,
+        "ops_per_sec": 724.8072860643593,
+        "mean_us": 1379.08535,
+        "p50_us": 930.7,
+        "p95_us": 3901.4,
+        "p99_us": 7157.9,
+        "p999_us": 15620.4
+      },
+      "metrics": {
+        "fsync_calls": 0.0,
+        "host_inodes": 10257.0,
+        "open_syscalls": 10000.0
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "Native-OS-FS",
+      "workload": "small_files_10000_write",
+      "durability": "Writeback",
+      "stats": {
+        "count": 10000,
+        "total_ms": 12326.968799999999,
+        "ops_per_sec": 811.2294402821884,
+        "mean_us": 1231.94894,
+        "p50_us": 929.3,
+        "p95_us": 2924.1,
+        "p99_us": 5625.9,
+        "p999_us": 12789.2
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "LocalDir-ST004",
+      "workload": "small_files_500_per_file_fsync",
+      "durability": "Durable",
+      "stats": {
+        "count": 500,
+        "total_ms": 1425.6068,
+        "ops_per_sec": 350.7278444519204,
+        "mean_us": 2850.1496,
+        "p50_us": 2347.1,
+        "p95_us": 5417.9,
+        "p99_us": 6805.8,
+        "p999_us": 8421.2
+      },
+      "metrics": {
+        "fsync_calls": 500.0,
+        "host_inodes": 757.0
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "redb-inline-0B",
+      "workload": "live_image_mixed_1500",
+      "durability": "Writeback",
+      "stats": {
+        "count": 1500,
+        "total_ms": 874.7334,
+        "ops_per_sec": 1714.8081918445093,
+        "mean_us": 582.9058666666667,
+        "p50_us": 160.5,
+        "p95_us": 517.5,
+        "p99_us": 2248.7,
+        "p999_us": 38893.1
+      },
+      "metrics": {
+        "file_size_bytes": 135278592.0,
+        "space_amp": 19.015238775297924
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "redb-inline-0B",
+      "workload": "live_image_batch50_1500",
+      "durability": "Durable",
+      "stats": {
+        "count": 1500,
+        "total_ms": 194.83149999999998,
+        "ops_per_sec": 7698.960383716186,
+        "mean_us": 6489.163333333333,
+        "p50_us": 5453.2,
+        "p95_us": 17437.2,
+        "p99_us": 20986.9,
+        "p999_us": 20986.9
+      },
+      "metrics": {
+        "file_size_bytes": 17379328.0,
+        "space_amp": 2.442899994658585
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "redb-inline-256B",
+      "workload": "live_image_mixed_1500",
+      "durability": "Writeback",
+      "stats": {
+        "count": 1500,
+        "total_ms": 364.5386,
+        "ops_per_sec": 4114.790587334236,
+        "mean_us": 242.9069333333333,
+        "p50_us": 134.7,
+        "p95_us": 425.3,
+        "p99_us": 1224.1,
+        "p999_us": 16312.9
+      },
+      "metrics": {
+        "file_size_bytes": 135278592.0,
+        "space_amp": 19.015238775297924
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "redb-inline-256B",
+      "workload": "live_image_batch50_1500",
+      "durability": "Durable",
+      "stats": {
+        "count": 1500,
+        "total_ms": 120.8472,
+        "ops_per_sec": 12412.368677139395,
+        "mean_us": 4022.7933333333335,
+        "p50_us": 3152.3,
+        "p95_us": 9717.8,
+        "p99_us": 11261.5,
+        "p999_us": 11261.5
+      },
+      "metrics": {
+        "file_size_bytes": 17379328.0,
+        "space_amp": 2.442899994658585
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "redb-inline-1024B",
+      "workload": "live_image_mixed_1500",
+      "durability": "Writeback",
+      "stats": {
+        "count": 1500,
+        "total_ms": 336.1218,
+        "ops_per_sec": 4462.667997136752,
+        "mean_us": 223.9808,
+        "p50_us": 135.4,
+        "p95_us": 434.4,
+        "p99_us": 1123.8,
+        "p999_us": 14350.7
+      },
+      "metrics": {
+        "file_size_bytes": 135278592.0,
+        "space_amp": 19.015238775297924
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "redb-inline-1024B",
+      "workload": "live_image_batch50_1500",
+      "durability": "Durable",
+      "stats": {
+        "count": 1500,
+        "total_ms": 130.77030000000002,
+        "ops_per_sec": 11470.494447133638,
+        "mean_us": 4352.813333333333,
+        "p50_us": 3587.1,
+        "p95_us": 8220.9,
+        "p99_us": 13901.3,
+        "p999_us": 13901.3
+      },
+      "metrics": {
+        "file_size_bytes": 17379328.0,
+        "space_amp": 2.442899994658585
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "redb-inline-4096B",
+      "workload": "live_image_mixed_1500",
+      "durability": "Writeback",
+      "stats": {
+        "count": 1500,
+        "total_ms": 328.4173,
+        "ops_per_sec": 4567.359880249914,
+        "mean_us": 218.8074,
+        "p50_us": 145.9,
+        "p95_us": 410.4,
+        "p99_us": 920.0,
+        "p999_us": 8180.1
+      },
+      "metrics": {
+        "file_size_bytes": 67907584.0,
+        "space_amp": 9.545330900646874
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "redb-inline-4096B",
+      "workload": "live_image_batch50_1500",
+      "durability": "Durable",
+      "stats": {
+        "count": 1500,
+        "total_ms": 203.138,
+        "ops_per_sec": 7384.142799476218,
+        "mean_us": 6765.03,
+        "p50_us": 6372.5,
+        "p95_us": 14301.1,
+        "p99_us": 15143.2,
+        "p999_us": 15143.2
+      },
+      "metrics": {
+        "file_size_bytes": 34222080.0,
+        "space_amp": 4.810376963321348
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "redb-inline-16384B",
+      "workload": "live_image_mixed_1500",
+      "durability": "Writeback",
+      "stats": {
+        "count": 1500,
+        "total_ms": 322.84790000000004,
+        "ops_per_sec": 4646.150710597776,
+        "mean_us": 215.1072,
+        "p50_us": 147.9,
+        "p95_us": 415.4,
+        "p99_us": 899.5,
+        "p999_us": 8114.0
+      },
+      "metrics": {
+        "file_size_bytes": 67907584.0,
+        "space_amp": 9.545330900646874
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "redb-inline-16384B",
+      "workload": "live_image_batch50_1500",
+      "durability": "Durable",
+      "stats": {
+        "count": 1500,
+        "total_ms": 190.75619999999998,
+        "ops_per_sec": 7863.440349514197,
+        "mean_us": 6353.476666666667,
+        "p50_us": 4938.7,
+        "p95_us": 12742.7,
+        "p99_us": 14332.6,
+        "p999_us": 14332.6
+      },
+      "metrics": {
+        "file_size_bytes": 34222080.0,
+        "space_amp": 4.810376963321348
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "redb-inline-65536B",
+      "workload": "live_image_mixed_1500",
+      "durability": "Writeback",
+      "stats": {
+        "count": 1500,
+        "total_ms": 436.01410000000004,
+        "ops_per_sec": 3440.255716500911,
+        "mean_us": 290.56093333333337,
+        "p50_us": 145.1,
+        "p95_us": 765.0,
+        "p99_us": 1927.1,
+        "p999_us": 15791.7
+      },
+      "metrics": {
+        "file_size_bytes": 135278592.0,
+        "space_amp": 19.015238775297924
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "redb-inline-65536B",
+      "workload": "live_image_batch50_1500",
+      "durability": "Durable",
+      "stats": {
+        "count": 1500,
+        "total_ms": 296.67519999999996,
+        "ops_per_sec": 5056.034343281812,
+        "mean_us": 9883.313333333334,
+        "p50_us": 8386.7,
+        "p95_us": 18538.9,
+        "p99_us": 29991.1,
+        "p999_us": 29991.1
+      },
+      "metrics": {
+        "file_size_bytes": 67907584.0,
+        "space_amp": 9.545330900646874
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "redb-inline-1024B",
+      "workload": "live_image_single_tx_100",
+      "durability": "Durable",
+      "stats": {
+        "count": 100,
+        "total_ms": 183.0563,
+        "ops_per_sec": 546.2800242329819,
+        "mean_us": 1830.075,
+        "p50_us": 1504.6,
+        "p95_us": 3695.3,
+        "p99_us": 4553.1,
+        "p999_us": 4922.1
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "redb-inline-16384B",
+      "workload": "live_image_single_tx_100",
+      "durability": "Durable",
+      "stats": {
+        "count": 100,
+        "total_ms": 186.1857,
+        "ops_per_sec": 537.0981767128195,
+        "mean_us": 1861.33,
+        "p50_us": 1494.5,
+        "p95_us": 3523.5,
+        "p99_us": 4707.3,
+        "p999_us": 4841.0
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "DualRegion-Container",
+      "workload": "live_image_mixed_1500",
+      "durability": "Writeback",
+      "stats": {
+        "count": 1500,
+        "total_ms": 229.06709999999998,
+        "ops_per_sec": 6548.299603042078,
+        "mean_us": 152.58146666666667,
+        "p50_us": 143.5,
+        "p95_us": 303.8,
+        "p99_us": 485.6,
+        "p999_us": 1240.1
+      },
+      "metrics": {
+        "file_size_bytes": 11308524.0,
+        "space_amp": 1.589566249005513
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "DualRegion-Container",
+      "workload": "live_image_batch50_1500",
+      "durability": "Durable",
+      "stats": {
+        "count": 1500,
+        "total_ms": 104.5271,
+        "ops_per_sec": 14350.34550848536,
+        "mean_us": 3479.02,
+        "p50_us": 2881.5,
+        "p95_us": 5535.9,
+        "p99_us": 8042.1,
+        "p999_us": 8042.1
+      },
+      "metrics": {
+        "file_size_bytes": 11308524.0,
+        "space_amp": 1.589566249005513
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "DualRegion-Container",
+      "workload": "live_image_single_tx_100",
+      "durability": "Durable",
+      "stats": {
+        "count": 100,
+        "total_ms": 264.3445,
+        "ops_per_sec": 378.2942334718521,
+        "mean_us": 2642.494,
+        "p50_us": 2196.3,
+        "p95_us": 4195.4,
+        "p99_us": 9144.1,
+        "p999_us": 9147.3
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "Chunk-64KiB",
+      "workload": "random_4k_overwrite",
+      "durability": "Writeback",
+      "stats": {
+        "count": 64,
+        "total_ms": 2.6546,
+        "ops_per_sec": 24109.09364876064,
+        "mean_us": 41.353125,
+        "p50_us": 39.0,
+        "p95_us": 51.3,
+        "p99_us": 78.4,
+        "p999_us": 138.0
+      },
+      "metrics": {
+        "extent_count": 383.0,
+        "write_amp": 1.0
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "Chunk-256KiB",
+      "workload": "random_4k_overwrite",
+      "durability": "Writeback",
+      "stats": {
+        "count": 64,
+        "total_ms": 2.1176,
+        "ops_per_sec": 30222.89384208538,
+        "mean_us": 32.8546875,
+        "p50_us": 24.9,
+        "p95_us": 69.8,
+        "p99_us": 85.6,
+        "p999_us": 153.9
+      },
+      "metrics": {
+        "extent_count": 191.0,
+        "write_amp": 1.0
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "Chunk-1024KiB",
+      "workload": "random_4k_overwrite",
+      "durability": "Writeback",
+      "stats": {
+        "count": 64,
+        "total_ms": 1.0768,
+        "ops_per_sec": 59435.36404160476,
+        "mean_us": 16.6671875,
+        "p50_us": 15.7,
+        "p95_us": 24.8,
+        "p99_us": 29.5,
+        "p999_us": 56.8
+      },
+      "metrics": {
+        "extent_count": 143.0,
+        "write_amp": 1.0
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "Chunk-4096KiB",
+      "workload": "random_4k_overwrite",
+      "durability": "Writeback",
+      "stats": {
+        "count": 64,
+        "total_ms": 1.1498000000000002,
+        "ops_per_sec": 55661.85423551922,
+        "mean_us": 17.7875,
+        "p50_us": 14.2,
+        "p95_us": 44.9,
+        "p99_us": 53.6,
+        "p999_us": 124.0
+      },
+      "metrics": {
+        "extent_count": 131.0,
+        "write_amp": 1.0
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "ExtentCopyUp",
+      "workload": "frozen_lower_partial_overwrite",
+      "durability": "Writeback",
+      "stats": {
+        "count": 8,
+        "total_ms": 0.4079,
+        "ops_per_sec": 19612.650159352783,
+        "mean_us": 45.8375,
+        "p50_us": 44.3,
+        "p95_us": 160.8,
+        "p99_us": 160.8,
+        "p999_us": 160.8
+      },
+      "metrics": {
+        "bytes_written": 32768.0,
+        "write_amp_vs_logical_patch": 1.0
+      }
+    },
+    {
+      "prototype": "proto-c",
+      "engine_or_variant": "FullCopyUp",
+      "workload": "frozen_lower_partial_overwrite",
+      "durability": "Writeback",
+      "stats": {
+        "count": 8,
+        "total_ms": 49.926199999999994,
+        "ops_per_sec": 160.23650908741303,
+        "mean_us": 6237.2875,
+        "p50_us": 34.0,
+        "p95_us": 49375.1,
+        "p99_us": 49375.1,
+        "p999_us": 49375.1
+      },
+      "metrics": {
+        "bytes_written": 16805888.0,
+        "write_amp_vs_logical_patch": 512.875
+      }
+    }
+  ]
+}

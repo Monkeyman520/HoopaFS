@@ -1,0 +1,219 @@
+{
+  "title": "Stage 0B Prototype D: Lazy Fork, Ephemeral Turn Checkpoint & apply_batch",
+  "host_os": "windows",
+  "host_arch": "x86_64",
+  "cpu_threads": 8,
+  "tier": "Decision",
+  "seed": 20261207,
+  "command": "D:\\HoopaFS\\prototypes\\target\\release\\proto_workspace_bench.exe --tier decision --seed 20261207 --out docs/benchmarks/stage-0",
+  "records": [
+    {
+      "prototype": "proto-d",
+      "engine_or_variant": "WorkspaceMgr-RouteD-Volatile",
+      "workload": "fork_1000_agents",
+      "durability": "Volatile",
+      "stats": {
+        "count": 1000,
+        "total_ms": 209.6202,
+        "ops_per_sec": 4770.532610883874,
+        "mean_us": 139.4042,
+        "p50_us": 121.6,
+        "p95_us": 224.5,
+        "p99_us": 316.4,
+        "p999_us": 433.2
+      },
+      "metrics": {
+        "mem_bytes_per_workspace": 448.0
+      }
+    },
+    {
+      "prototype": "proto-d",
+      "engine_or_variant": "WorkspaceMgr-RouteD-Volatile",
+      "workload": "apply_batch_2_files",
+      "durability": "Volatile",
+      "stats": {
+        "count": 1000,
+        "total_ms": 209.6651,
+        "ops_per_sec": 4769.510996346078,
+        "mean_us": 64.3682,
+        "p50_us": 34.4,
+        "p95_us": 148.9,
+        "p99_us": 218.8,
+        "p999_us": 569.6
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-d",
+      "engine_or_variant": "WorkspaceMgr-RouteD-Volatile",
+      "workload": "ephemeral_checkpoint_create",
+      "durability": "Volatile",
+      "stats": {
+        "count": 1000,
+        "total_ms": 209.6742,
+        "ops_per_sec": 4769.30399639059,
+        "mean_us": 0.8616,
+        "p50_us": 0.3,
+        "p95_us": 2.2,
+        "p99_us": 13.3,
+        "p999_us": 45.5
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-d",
+      "engine_or_variant": "WorkspaceMgr-RouteD-Volatile",
+      "workload": "ephemeral_checkpoint_rollback",
+      "durability": "Volatile",
+      "stats": {
+        "count": 1000,
+        "total_ms": 209.6813,
+        "ops_per_sec": 4769.142503408745,
+        "mean_us": 4.3102,
+        "p50_us": 3.5,
+        "p95_us": 7.1,
+        "p99_us": 11.4,
+        "p999_us": 26.3
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-d",
+      "engine_or_variant": "WorkspaceMgr-RouteD-Volatile",
+      "workload": "ephemeral_commit_snapshot",
+      "durability": "Volatile",
+      "stats": {
+        "count": 500,
+        "total_ms": 209.69070000000002,
+        "ops_per_sec": 2384.4643563114623,
+        "mean_us": 0.3688,
+        "p50_us": 0.3,
+        "p95_us": 0.7,
+        "p99_us": 1.0,
+        "p999_us": 18.6
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-d",
+      "engine_or_variant": "WorkspaceMgr-RouteD-Volatile",
+      "workload": "ephemeral_discard",
+      "durability": "Volatile",
+      "stats": {
+        "count": 500,
+        "total_ms": 209.6933,
+        "ops_per_sec": 2384.434791192661,
+        "mean_us": 0.1584,
+        "p50_us": 0.1,
+        "p95_us": 0.3,
+        "p99_us": 0.6,
+        "p999_us": 0.9
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-d",
+      "engine_or_variant": "WorkspaceMgr-RouteD-Writeback",
+      "workload": "fork_1000_agents",
+      "durability": "Writeback",
+      "stats": {
+        "count": 1000,
+        "total_ms": 260.03409999999997,
+        "ops_per_sec": 3845.649474434315,
+        "mean_us": 158.503,
+        "p50_us": 133.1,
+        "p95_us": 263.7,
+        "p99_us": 352.2,
+        "p999_us": 620.4
+      },
+      "metrics": {
+        "mem_bytes_per_workspace": 448.0
+      }
+    },
+    {
+      "prototype": "proto-d",
+      "engine_or_variant": "WorkspaceMgr-RouteD-Writeback",
+      "workload": "apply_batch_2_files",
+      "durability": "Writeback",
+      "stats": {
+        "count": 1000,
+        "total_ms": 260.05,
+        "ops_per_sec": 3845.414343395501,
+        "mean_us": 92.473,
+        "p50_us": 76.1,
+        "p95_us": 211.0,
+        "p99_us": 362.4,
+        "p999_us": 662.1
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-d",
+      "engine_or_variant": "WorkspaceMgr-RouteD-Writeback",
+      "workload": "ephemeral_checkpoint_create",
+      "durability": "Writeback",
+      "stats": {
+        "count": 1000,
+        "total_ms": 260.06030000000004,
+        "ops_per_sec": 3845.262041149687,
+        "mean_us": 1.4363,
+        "p50_us": 0.7,
+        "p95_us": 4.1,
+        "p99_us": 11.3,
+        "p999_us": 73.0
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-d",
+      "engine_or_variant": "WorkspaceMgr-RouteD-Writeback",
+      "workload": "ephemeral_checkpoint_rollback",
+      "durability": "Writeback",
+      "stats": {
+        "count": 1000,
+        "total_ms": 260.06960000000004,
+        "ops_per_sec": 3845.1245358934684,
+        "mean_us": 5.8348,
+        "p50_us": 4.7,
+        "p95_us": 10.1,
+        "p99_us": 14.4,
+        "p999_us": 36.9
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-d",
+      "engine_or_variant": "WorkspaceMgr-RouteD-Writeback",
+      "workload": "ephemeral_commit_snapshot",
+      "durability": "Writeback",
+      "stats": {
+        "count": 500,
+        "total_ms": 260.0796,
+        "ops_per_sec": 1922.4883458756472,
+        "mean_us": 1.8956,
+        "p50_us": 0.8,
+        "p95_us": 2.5,
+        "p99_us": 4.8,
+        "p999_us": 348.4
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-d",
+      "engine_or_variant": "WorkspaceMgr-RouteD-Writeback",
+      "workload": "ephemeral_discard",
+      "durability": "Writeback",
+      "stats": {
+        "count": 500,
+        "total_ms": 260.08320000000003,
+        "ops_per_sec": 1922.4617353216202,
+        "mean_us": 0.7072,
+        "p50_us": 0.2,
+        "p95_us": 1.0,
+        "p99_us": 1.8,
+        "p999_us": 114.6
+      },
+      "metrics": {}
+    }
+  ]
+}

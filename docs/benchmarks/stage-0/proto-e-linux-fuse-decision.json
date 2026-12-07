@@ -1,0 +1,260 @@
+{
+  "title": "Stage 0B Prototype E: Handle Fast Path, Vectored IO & Linux FUSE (fuser vs fuse3) Benchmark (WSL2 Arch Linux)",
+  "host_os": "linux",
+  "host_arch": "x86_64",
+  "cpu_threads": 2,
+  "tier": "Decision",
+  "seed": 20261207,
+  "command": "/tmp/hoopafs-linux-target/release/proto_io_bench --tier decision --seed 20261207 --out docs/benchmarks/stage-0",
+  "records": [
+    {
+      "prototype": "proto-e",
+      "engine_or_variant": "HandleFastPath-L1Cache-read_into",
+      "workload": "read_4k_flushed",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 1.014766,
+        "ops_per_sec": 1970897.7242043978,
+        "mean_us": 0.4769095,
+        "p50_us": 0.439,
+        "p95_us": 0.766,
+        "p99_us": 0.948,
+        "p999_us": 1.301
+      },
+      "metrics": {
+        "copy_bytes_per_op": 4096.0,
+        "path_resolutions": 0.0
+      }
+    },
+    {
+      "prototype": "proto-e",
+      "engine_or_variant": "HandleFastPath-RangeRead-read_into",
+      "workload": "read_4k_flushed",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 3.380959,
+        "ops_per_sec": 591548.1376733643,
+        "mean_us": 1.6683375,
+        "p50_us": 1.373,
+        "p95_us": 1.953,
+        "p99_us": 9.607,
+        "p999_us": 36.086
+      },
+      "metrics": {
+        "copy_bytes_per_op": 4096.0,
+        "path_resolutions": 0.0
+      }
+    },
+    {
+      "prototype": "proto-e",
+      "engine_or_variant": "Vectored-readv-4x4KiB",
+      "workload": "read_16k_vectored",
+      "durability": "Writeback",
+      "stats": {
+        "count": 1000,
+        "total_ms": 4.512239,
+        "ops_per_sec": 221619.46652205256,
+        "mean_us": 4.411841000000001,
+        "p50_us": 3.917,
+        "p95_us": 5.337,
+        "p99_us": 8.459,
+        "p999_us": 45.02
+      },
+      "metrics": {
+        "copy_bytes_per_op": 16384.0,
+        "path_resolutions": 0.0
+      }
+    },
+    {
+      "prototype": "proto-e",
+      "engine_or_variant": "PathVFS-PerOpOpen",
+      "workload": "read_4k_flushed",
+      "durability": "Writeback",
+      "stats": {
+        "count": 1000,
+        "total_ms": 1.957691,
+        "ops_per_sec": 510805.8421885783,
+        "mean_us": 1.918745,
+        "p50_us": 1.669,
+        "p95_us": 2.508,
+        "p99_us": 3.948,
+        "p999_us": 25.711
+      },
+      "metrics": {
+        "path_resolutions": 1000.0
+      }
+    },
+    {
+      "prototype": "proto-e",
+      "engine_or_variant": "Native-Linux-FileHandle",
+      "workload": "read_4k_flushed",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 2.473522,
+        "ops_per_sec": 808563.6594297524,
+        "mean_us": 1.2127875,
+        "p50_us": 1.075,
+        "p95_us": 1.695,
+        "p99_us": 3.254,
+        "p999_us": 16.153
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-e-linux",
+      "engine_or_variant": "FUSE-fuser-StrictCoherence",
+      "workload": "read_4k_flushed",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 88.36118699999999,
+        "ops_per_sec": 22634.372261205594,
+        "mean_us": 44.0896895,
+        "p50_us": 42.165,
+        "p95_us": 74.509,
+        "p99_us": 112.72,
+        "p999_us": 179.6
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-e-linux",
+      "engine_or_variant": "FUSE-fuser-StrictCoherence-stat",
+      "workload": "stat_ops",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 176.22005299999998,
+        "ops_per_sec": 11349.446138232634,
+        "mean_us": 88.013183,
+        "p50_us": 75.086,
+        "p95_us": 134.554,
+        "p99_us": 253.426,
+        "p999_us": 690.5
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-e-linux",
+      "engine_or_variant": "FUSE-fuser-Balanced",
+      "workload": "read_4k_flushed",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 4.048309,
+        "ops_per_sec": 494033.43470076023,
+        "mean_us": 1.997574,
+        "p50_us": 0.719,
+        "p95_us": 1.279,
+        "p99_us": 36.324,
+        "p999_us": 74.133
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-e-linux",
+      "engine_or_variant": "FUSE-fuser-ExclusiveMount",
+      "workload": "read_4k_flushed",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 4.013954999999999,
+        "ops_per_sec": 498261.68953065,
+        "mean_us": 1.9812049999999999,
+        "p50_us": 0.692,
+        "p95_us": 1.244,
+        "p99_us": 34.192,
+        "p999_us": 84.677
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-e-linux",
+      "engine_or_variant": "FUSE-fuse3-StrictCoherence",
+      "workload": "read_4k_flushed",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 151.029585,
+        "ops_per_sec": 13242.438559306112,
+        "mean_us": 75.4387515,
+        "p50_us": 62.019,
+        "p95_us": 123.411,
+        "p99_us": 214.18,
+        "p999_us": 839.006
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-e-linux",
+      "engine_or_variant": "FUSE-fuse3-StrictCoherence-stat",
+      "workload": "stat_ops",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 298.41805,
+        "ops_per_sec": 6702.007469052224,
+        "mean_us": 149.111239,
+        "p50_us": 133.804,
+        "p95_us": 227.623,
+        "p99_us": 373.367,
+        "p999_us": 853.099
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-e-linux",
+      "engine_or_variant": "FUSE-fuse3-ExclusiveMount",
+      "workload": "read_4k_flushed",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 9.713881,
+        "ops_per_sec": 205890.93072068723,
+        "mean_us": 4.822595000000001,
+        "p50_us": 0.88,
+        "p95_us": 36.686,
+        "p99_us": 81.509,
+        "p999_us": 174.864
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-e-linux",
+      "engine_or_variant": "Core-batch_stat",
+      "workload": "stat_ops",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 0.426131,
+        "ops_per_sec": 4693392.407499102,
+        "mean_us": 0.1845965,
+        "p50_us": 0.151,
+        "p95_us": 0.171,
+        "p99_us": 0.184,
+        "p999_us": 0.717
+      },
+      "metrics": {}
+    },
+    {
+      "prototype": "proto-e-linux",
+      "engine_or_variant": "Native-Linux-stat",
+      "workload": "stat_ops",
+      "durability": "Writeback",
+      "stats": {
+        "count": 2000,
+        "total_ms": 1.250062,
+        "ops_per_sec": 1599920.6439360608,
+        "mean_us": 0.60412,
+        "p50_us": 0.58,
+        "p95_us": 0.621,
+        "p99_us": 0.943,
+        "p999_us": 1.895
+      },
+      "metrics": {}
+    }
+  ]
+}

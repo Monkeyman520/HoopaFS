@@ -1,0 +1,17 @@
+{
+  "seed": 20261207,
+  "crash_iterations": 250,
+  "data_first_violations": 0,
+  "orphan_blobs_cleaned": 86,
+  "silent_corruptions_injected": 16,
+  "silent_corruptions_detected": 16,
+  "gc_resurrection_attempts_blocked": 20,
+  "gc_reachable_loss_count": 0,
+  "compaction_pin_violations": 0,
+  "enospc_user_rejected": true,
+  "enospc_reserve_forward_progress": true,
+  "same_epoch_unlinked_handle_ok": true,
+  "rollback_estale_enforced": true,
+  "dirty_buffers_discarded": true,
+  "invalidation_hooks_fired": 1
+}
