@@ -1,3 +1,134 @@
 # Context
 
 ## Concepts
+
+### HoopaFS
+- **Definition:** A cross-platform, high-performance, isolated, recoverable, versioned, and portable universal filesystem engine implemented in Rust; `UVFS` serves as the temporary baseline codename while `HoopaFS` is the repository and engineering name.
+- **Synonyms:** UVFS
+
+### StoragePool
+- **Definition:** The unit managing the authoritative metadata database or WAL, physical data backend, physical capacity reserves (`Metadata Reserve`, `Maintenance Reserve`, `Emergency Reserve`), transaction scheduling, and trusted data-sharing domain; standalone mode allows one authoritative Core writer per persistent pool.
+- **Synonyms:** Pool
+- **Relationships:**
+  - contains Volume
+  - contains Blob
+  - contains TransactionGroup
+
+### Volume
+- **Definition:** An independent logical filesystem and the primary boundary of filesystem semantics within a `StoragePool`.
+- **Relationships:**
+  - belongs to StoragePool
+  - contains Branch
+  - contains Snapshot
+  - contains Commit
+
+### Branch
+- **Definition:** An independent writable version view and CoW write-isolation boundary maintaining its own `HEAD`, `Base`, and `BranchEpoch`.
+- **Relationships:**
+  - belongs to Volume
+  - contains BranchEpoch
+  - contains ActiveState
+  - contains DurableState
+  - references Commit
+
+### BranchEpoch
+- **Definition:** A monotonically increasing generation on a `Branch` incremented on `Rollback`, forced switch, or destruction; invalidates stale open handles (`ESTALE`) and scopes `INV-008` (open-unlinked handle access) to within the same epoch.
+- **Synonyms:** Epoch
+- **Relationships:**
+  - belongs to Branch
+
+### Snapshot
+- **Definition:** An immutable durable view pointing to a fixed `Commit` (except in volatile memory pools where power-loss durability is absent).
+- **Relationships:**
+  - belongs to Volume
+  - references Commit
+
+### EphemeralTurnCheckpoint
+- **Definition:** A lightweight in-memory or unflushed-WAL checkpoint bypassing `fsync` for millisecond AI Agent rollback (`VER-013`), optionally promotable to a durable `Snapshot`, explicitly declared non-durable across power loss.
+- **Synonyms:** Ephemeral Checkpoint, VER-013
+- **Relationships:**
+  - belongs to Branch
+  - references ActiveState
+
+### Commit
+- **Definition:** An immutable published logical filesystem state recorded in a multi-parent Commit DAG for snapshots, branch bases, sync anchors, and future merges.
+- **Relationships:**
+  - belongs to Volume
+
+### ActiveState
+- **Definition:** Currently accepted, observable metadata and dirty extents per `Branch`, decoupled from `DurableState` and `Commit`.
+- **Synonyms:** Runtime Revision
+- **Relationships:**
+  - belongs to Branch
+
+### DurableState
+- **Definition:** The crash-recoverable persisted prefix reached via `TransactionGroup` and `fsync` barriers; must never reference unpersisted data objects.
+- **Synonyms:** Durable Revision
+- **Relationships:**
+  - belongs to Branch
+  - depends on TransactionGroup
+
+### Namespace
+- **Definition:** A mounted filesystem view hierarchy enforcing logical root containment (`INV-012`) and symlink/path-traversal boundaries.
+- **Relationships:**
+  - belongs to Workspace
+
+### Workspace
+- **Definition:** An access environment combining `Namespace`, capability permissions, `DualTrackQuota`, and lifecycle (persistent or ephemeral); sharing a `Volume` does not provide CoW write isolation without an independent `Branch`.
+- **Relationships:**
+  - contains Namespace
+  - contains DualTrackQuota
+  - references Branch
+
+### Session
+- **Definition:** Caller identity, authorized open file handles (`Handle`), and per-session runtime resource bounds.
+- **Relationships:**
+  - belongs to Workspace
+
+### Blob
+- **Definition:** An immutable data object with a non-reusable `Blob ID` decoupled from optional BLAKE3 content hashing, managed through a 5-state lifecycle (`Staged` -> `Published` -> `Retired` -> `Reclaimable` -> `Deleted`) and protected by `LocationGeneration` and `ReaderPin`.
+- **Relationships:**
+  - belongs to StoragePool
+
+### Extent
+- **Definition:** A logical file byte-range mapping `(Inode ID, Offset) -> (Blob ID, Blob Offset, Length)` decoupling logical `Content Revision` from physical allocation (`Pack Segment`, inline data, or external storage).
+- **Relationships:**
+  - belongs to Volume
+  - references Blob
+
+### TransactionGroup
+- **Definition:** A physical durability batch (`Open` -> `Quiescing` -> `Syncing` -> `Committed`/`Failed` -> `Retired`) enforcing data-first persistence ordering and `fsync` barriers per `StoragePool`.
+- **Synonyms:** TXG
+- **Relationships:**
+  - belongs to StoragePool
+
+### DualTrackQuota
+- **Definition:** Two independent CoW quotas enforced per `Workspace`: `Workspace Logical Quota` (`O(1)` incremental visible logical bytes and inode count) and `Exclusive Write Budget` (newly allocated, un-reclaimed physical `Blob` bytes).
+- **Synonyms:** CoW Dual-Track Quota
+- **Relationships:**
+  - belongs to Workspace
+  - depends on StoragePool
+
+### LiveImage
+- **Definition:** A single-file read-write mountable filesystem container (`work.img`), evaluated in Stage 0 between `redb` single-file strict inline mode and a lightweight dual-region single-file container.
+- **Synonyms:** work.img
+- **Relationships:**
+  - implements StoragePool
+
+### PortableImage
+- **Definition:** An engine-independent self-contained logical image (`work.pfs`) with Header, Manifest, Logical Metadata, Data Segments, BLAKE3 Merkle tree (64 KiB block candidate) and Random Access Index, and Footer, supporting `Lazy Mount` with `O(log N)` on-demand integrity verification, writable overlay, and cross-backend restore.
+- **Synonyms:** work.pfs
+- **Relationships:**
+  - references Snapshot
+  - references Blob
+
+### FilesystemProvider
+- **Definition:** A first-class filesystem provider contract (`Managed` and Frozen-Lower `Overlay` with Extent Copy-up in P0; `Passthrough` deferred to P1/Phase 2.5) with explicit `Capability` declaration and no silent semantic downgrade.
+- **Synonyms:** Provider
+- **Relationships:**
+  - belongs to HoopaFS
+
+### MutationPlan
+- **Definition:** A bounded transaction payload carrying read set, predicates (non-existent dentry, empty-dir rmdir, rename cycle check), version/epoch checks, write set, and `Operation ID` for idempotent status lookup on `Unknown` commit outcomes.
+- **Relationships:**
+  - belongs to TransactionGroup
