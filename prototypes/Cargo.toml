@@ -2,6 +2,10 @@
 resolver = "2"
 members = [
     "proto-common",
+    "proto-meta",
+    "proto-txg",
+    "proto-layout",
+    "proto-recovery",
 ]
 
 [workspace.package]
@@ -24,3 +28,7 @@ redb = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 proptest = "1"
 proto-common = { path = "proto-common" }
+proto-meta = { path = "proto-meta" }
+proto-txg = { path = "proto-txg" }
+proto-layout = { path = "proto-layout" }
+proto-recovery = { path = "proto-recovery" }

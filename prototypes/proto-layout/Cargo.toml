@@ -1,0 +1,16 @@
+[package]
+name = "proto-layout"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+proto-common.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+crc32fast.workspace = true
+blake3.workspace = true
+redb.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+tempfile.workspace = true
