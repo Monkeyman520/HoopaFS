@@ -4,6 +4,13 @@ use fs_core::{
     PACK_SEGMENT_SIZE_DEFAULT, PoolId, PoolReservesConfig, PortabilityProfile, QuotaConfig,
     ROOT_INODE_ID, Session, SessionId, SnapshotId, VolumeId, Workspace, WorkspaceId, now_unix_ns,
 };
+use fs_core::{FrozenLower, NodeKind};
+use fs_image::{
+    BackupLayoutKind, ExportOptions, ImageViewSelector, PortableImageLower, RestoreOptions,
+    create_native_backup_overwrite, export_branch, export_directory, export_pool,
+    export_snapshot, export_volume, export_workspace, inspect_image, restore_native_backup,
+    restore_to_directory, restore_to_pool, verify_image, verify_native_backup,
+};
 use fs_storage::{MetadataBackendKind, PoolOpenOptions, StorageBackendKind, open_pool};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -217,6 +224,8 @@ pub fn run_cli_args(args: &[String]) -> Result<String, (i32, String)> {
                 FsError::NoSpace => 13,
                 FsError::IncompatibleFormat(_) => 14,
                 FsError::CapabilityUnsupported(_) => 15,
+                FsError::CorruptionDetected(_) => 16,
+                FsError::PortabilityViolation(_) => 17,
                 _ => 1,
             };
             let msg = if opts.json {
@@ -234,6 +243,11 @@ pub fn run_cli_args(args: &[String]) -> Result<String, (i32, String)> {
 }
 
 fn execute_command(opts: &CliGlobalOpts, pos: &[String]) -> FsResult<String> {
+    match pos.first().map(|s| s.as_str()) {
+        Some("image") => return execute_image_command(opts, &pos[1..]),
+        Some("backup") => return execute_backup_command(opts, &pos[1..]),
+        _ => {}
+    }
     let core = open_cli_core(opts)?;
     let now = now_unix_ns();
 
@@ -561,6 +575,534 @@ fn execute_command(opts: &CliGlobalOpts, pos: &[String]) -> FsResult<String> {
     }
 }
 
+fn parse_portability_flag(s: &str) -> FsResult<PortabilityProfile> {
+    match s {
+        "native" => Ok(PortabilityProfile::Native),
+        "portable" => Ok(PortabilityProfile::Portable),
+        other => Err(FsError::InvalidArgument(format!(
+            "unknown portability profile {other:?}"
+        ))),
+    }
+}
+
+fn parse_selector_flag(s: &str) -> FsResult<ImageViewSelector> {
+    if s == "default" {
+        return Ok(ImageViewSelector::Default);
+    }
+    if let Some(idx) = s.strip_prefix("tree:") {
+        let index = idx
+            .parse::<usize>()
+            .map_err(|_| FsError::InvalidArgument(format!("invalid tree selector {s:?}")))?;
+        return Ok(ImageViewSelector::TreeIndex { index });
+    }
+    if let Some(rest) = s.strip_prefix("branch:") {
+        let (vol, branch) = rest
+            .split_once(':')
+            .ok_or_else(|| FsError::InvalidArgument(format!("invalid branch selector {s:?}")))?;
+        let vid = vol
+            .parse::<u64>()
+            .map_err(|_| FsError::InvalidArgument(format!("invalid volume id in {s:?}")))?;
+        return Ok(ImageViewSelector::VolumeBranch {
+            volume_id: VolumeId(vid),
+            branch: branch.to_string(),
+        });
+    }
+    if let Some(rest) = s.strip_prefix("snap:") {
+        let (vol, snap) = rest
+            .split_once(':')
+            .ok_or_else(|| FsError::InvalidArgument(format!("invalid snap selector {s:?}")))?;
+        let vid = vol
+            .parse::<u64>()
+            .map_err(|_| FsError::InvalidArgument(format!("invalid volume id in {s:?}")))?;
+        return Ok(ImageViewSelector::VolumeSnapshot {
+            volume_id: VolumeId(vid),
+            snapshot: snap.to_string(),
+        });
+    }
+    if let Some(rest) = s.strip_prefix("commit:") {
+        let (vol, cid) = rest
+            .split_once(':')
+            .ok_or_else(|| FsError::InvalidArgument(format!("invalid commit selector {s:?}")))?;
+        let vid = vol
+            .parse::<u64>()
+            .map_err(|_| FsError::InvalidArgument(format!("invalid volume id in {s:?}")))?;
+        let commit = cid
+            .parse::<u64>()
+            .map_err(|_| FsError::InvalidArgument(format!("invalid commit id in {s:?}")))?;
+        return Ok(ImageViewSelector::VolumeCommit {
+            volume_id: VolumeId(vid),
+            commit_id: CommitId(commit),
+        });
+    }
+    Err(FsError::InvalidArgument(format!(
+        "unknown selector {s:?} (expected default|tree:N|branch:VOL:NAME|snap:VOL:NAME|commit:VOL:ID)"
+    )))
+}
+
+fn parse_backup_layout(s: &str) -> FsResult<BackupLayoutKind> {
+    match s {
+        "route-d-pack" => Ok(BackupLayoutKind::RouteDPack),
+        "route-d-dir" => Ok(BackupLayoutKind::RouteDLocalDir),
+        "route-c-pack" => Ok(BackupLayoutKind::RouteCPack),
+        "route-c-dir" => Ok(BackupLayoutKind::RouteCLocalDir),
+        "dual-region" => Ok(BackupLayoutKind::DualRegionImage),
+        "redb-single" => Ok(BackupLayoutKind::RedbSingleFile),
+        other => Err(FsError::InvalidArgument(format!(
+            "unknown backup layout {other:?}"
+        ))),
+    }
+}
+
+fn execute_image_command(opts: &CliGlobalOpts, args: &[String]) -> FsResult<String> {
+    let sub = args
+        .first()
+        .map(|s| s.as_str())
+        .ok_or_else(|| FsError::InvalidArgument("missing image subcommand".into()))?;
+    let rest = &args[1..];
+    match sub {
+        "export" => {
+            let mut scope = "pool".to_string();
+            let mut id_arg: Option<u64> = None;
+            let mut src_dir: Option<PathBuf> = None;
+            let mut portability = PortabilityProfile::Portable;
+            let mut strict_git = false;
+            let mut free = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--scope" => {
+                        i += 1;
+                        scope = rest
+                            .get(i)
+                            .ok_or_else(|| FsError::InvalidArgument("missing --scope value".into()))?
+                            .clone();
+                    }
+                    "--id" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| FsError::InvalidArgument("missing --id value".into()))?;
+                        id_arg = Some(
+                            v.parse::<u64>()
+                                .map_err(|_| FsError::InvalidArgument(format!("invalid --id {v:?}")))?,
+                        );
+                    }
+                    "--src" => {
+                        i += 1;
+                        src_dir = Some(PathBuf::from(
+                            rest.get(i)
+                                .ok_or_else(|| FsError::InvalidArgument("missing --src value".into()))?,
+                        ));
+                    }
+                    "--portability" => {
+                        i += 1;
+                        portability = parse_portability_flag(
+                            rest.get(i)
+                                .ok_or_else(|| FsError::InvalidArgument("missing --portability value".into()))?,
+                        )?;
+                    }
+                    "--strict-git" => strict_git = true,
+                    other => free.push(other.to_string()),
+                }
+                i += 1;
+            }
+            let out_pfs = PathBuf::from(
+                free.first()
+                    .ok_or_else(|| FsError::InvalidArgument("missing output .pfs path".into()))?,
+            );
+            let exp_opts = ExportOptions {
+                portability,
+                strict_git,
+                now_ns: now_unix_ns(),
+            };
+            let result = match scope.as_str() {
+                "dir" | "directory" => {
+                    let src = src_dir.ok_or_else(|| {
+                        FsError::InvalidArgument("--src <DIR> required for --scope dir".into())
+                    })?;
+                    export_directory(&src, &out_pfs, &exp_opts)?
+                }
+                "snapshot" => {
+                    let sid = SnapshotId(id_arg.ok_or_else(|| {
+                        FsError::InvalidArgument("--id <SNAP_ID> required for --scope snapshot".into())
+                    })?);
+                    let core = open_cli_core(opts)?;
+                    export_snapshot(&core, VolumeId(opts.vol_id), sid, &out_pfs, &exp_opts)?
+                }
+                "branch" => {
+                    let core = open_cli_core(opts)?;
+                    let bid = if let Some(id) = id_arg {
+                        BranchId(id)
+                    } else {
+                        let (ws, _) = resolve_branch_and_ctx(&core, opts)?;
+                        ws.branch_id
+                    };
+                    export_branch(&core, VolumeId(opts.vol_id), bid, &out_pfs, &exp_opts)?
+                }
+                "workspace" => {
+                    let core = open_cli_core(opts)?;
+                    let (ws, sess) = resolve_branch_and_ctx(&core, opts)?;
+                    export_workspace(core.fs().as_ref(), &ws, &sess, &out_pfs, &exp_opts)?
+                }
+                "volume" => {
+                    let core = open_cli_core(opts)?;
+                    let vid = VolumeId(id_arg.unwrap_or(opts.vol_id));
+                    export_volume(&core, vid, &out_pfs, &exp_opts)?
+                }
+                "pool" => {
+                    let core = open_cli_core(opts)?;
+                    export_pool(&core, &out_pfs, &exp_opts)?
+                }
+                other => {
+                    return Err(FsError::InvalidArgument(format!("unknown --scope {other:?}")));
+                }
+            };
+            Ok(format_output(
+                opts.json,
+                json!({
+                    "exported": out_pfs.display().to_string(),
+                    "result": result,
+                }),
+                format!(
+                    "exported {} ({} logical bytes, {} unique bytes)",
+                    out_pfs.display(),
+                    result.manifest.total_logical_bytes,
+                    result.manifest.total_unique_data_bytes
+                ),
+            ))
+        }
+        "inspect" => {
+            let pfs = PathBuf::from(
+                rest.first()
+                    .ok_or_else(|| FsError::InvalidArgument("missing .pfs path".into()))?,
+            );
+            let rep = inspect_image(&pfs)?;
+            Ok(format_output(
+                opts.json,
+                json!({ "inspect": rep }),
+                format!(
+                    "pfs={} trees={} volumes={} logical_bytes={}",
+                    pfs.display(),
+                    rep.tree_count,
+                    rep.volume_count,
+                    rep.manifest.total_logical_bytes
+                ),
+            ))
+        }
+        "verify" => {
+            let pfs = PathBuf::from(
+                rest.first()
+                    .ok_or_else(|| FsError::InvalidArgument("missing .pfs path".into()))?,
+            );
+            let rep = verify_image(&pfs)?;
+            Ok(format_output(
+                opts.json,
+                json!({ "verify": rep }),
+                format!(
+                    "verified {} blocks={} bytes={}",
+                    pfs.display(),
+                    rep.blocks_verified,
+                    rep.verified_data_bytes
+                ),
+            ))
+        }
+        "restore" => {
+            let mut target_dir: Option<PathBuf> = None;
+            let mut to_pool = false;
+            let mut selector = ImageViewSelector::Default;
+            let mut portability = PortabilityProfile::Native;
+            let mut strict_git = false;
+            let mut overwrite = false;
+            let mut free = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--target-dir" => {
+                        i += 1;
+                        target_dir = Some(PathBuf::from(
+                            rest.get(i)
+                                .ok_or_else(|| FsError::InvalidArgument("missing --target-dir value".into()))?,
+                        ));
+                    }
+                    "--to-pool" => to_pool = true,
+                    "--selector" => {
+                        i += 1;
+                        selector = parse_selector_flag(
+                            rest.get(i)
+                                .ok_or_else(|| FsError::InvalidArgument("missing --selector value".into()))?,
+                        )?;
+                    }
+                    "--portability" => {
+                        i += 1;
+                        portability = parse_portability_flag(
+                            rest.get(i)
+                                .ok_or_else(|| FsError::InvalidArgument("missing --portability value".into()))?,
+                        )?;
+                    }
+                    "--strict-git" => strict_git = true,
+                    "--overwrite" => overwrite = true,
+                    other => free.push(other.to_string()),
+                }
+                i += 1;
+            }
+            let pfs = PathBuf::from(
+                free.first()
+                    .ok_or_else(|| FsError::InvalidArgument("missing .pfs path".into()))?,
+            );
+            let r_opts = RestoreOptions {
+                portability,
+                strict_git,
+                selector,
+                target_platform: None,
+                overwrite,
+                target_volume_id: None,
+                target_branch: None,
+            };
+            if let Some(dir) = target_dir {
+                let rep = restore_to_directory(&pfs, &dir, &r_opts)?;
+                Ok(format_output(
+                    opts.json,
+                    json!({ "restored_dir": dir.display().to_string(), "report": rep }),
+                    format!(
+                        "restored {} entries ({} bytes) to {}",
+                        rep.entries_restored,
+                        rep.bytes_restored,
+                        dir.display()
+                    ),
+                ))
+            } else if to_pool {
+                let core = open_cli_core(opts)?;
+                let rep = restore_to_pool(&pfs, &core, &r_opts)?;
+                Ok(format_output(
+                    opts.json,
+                    json!({ "restored_pool": opts.pool_path.display().to_string(), "report": rep }),
+                    format!(
+                        "restored {} volume(s), {} branch(es), {} commit(s), {} entry(ies)",
+                        rep.restored_volumes.len(),
+                        rep.restored_branches,
+                        rep.restored_commits,
+                        rep.entries_materialized
+                    ),
+                ))
+            } else {
+                Err(FsError::InvalidArgument(
+                    "specify either --target-dir <DIR> or --to-pool".into(),
+                ))
+            }
+        }
+        "mount" => {
+            let mut selector = ImageViewSelector::Default;
+            let mut free = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--selector" => {
+                        i += 1;
+                        selector = parse_selector_flag(
+                            rest.get(i)
+                                .ok_or_else(|| FsError::InvalidArgument("missing --selector value".into()))?,
+                        )?;
+                    }
+                    other => free.push(other.to_string()),
+                }
+                i += 1;
+            }
+            if free.len() < 3 {
+                return Err(FsError::InvalidArgument(
+                    "usage: image mount [--selector <SEL>] <PFS> <ls|cat|stat> <PATH>".into(),
+                ));
+            }
+            let pfs = PathBuf::from(&free[0]);
+            let op = free[1].as_str();
+            let req_path = free[2].as_str();
+            let lower = PortableImageLower::open(&pfs, selector)?;
+            let ino = resolve_lower_path(&lower, req_path)?;
+            match op {
+                "ls" => {
+                    let entries = lower.readdir(ino)?;
+                    Ok(format_output(
+                        opts.json,
+                        json!({ "entries": entries, "telemetry": {
+                            "data_bytes_read": lower.telemetry().data_bytes_read,
+                            "block_verifications": lower.telemetry().block_verifications,
+                        }}),
+                        entries
+                            .iter()
+                            .map(|d| d.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ))
+                }
+                "stat" => {
+                    let meta = lower.stat(ino)?;
+                    Ok(format_output(
+                        opts.json,
+                        json!({ "stat": meta }),
+                        format!(
+                            "ino={} kind={:?} mode={:o} size={}",
+                            meta.lower_ino.0, meta.kind, meta.mode, meta.size
+                        ),
+                    ))
+                }
+                "cat" => {
+                    let meta = lower.stat(ino)?;
+                    if meta.kind != NodeKind::File {
+                        return Err(FsError::IsADirectory);
+                    }
+                    let data = lower.read_range(ino, 0, meta.size as usize)?;
+                    let tel = lower.telemetry();
+                    let text_out = String::from_utf8_lossy(&data).into_owned();
+                    Ok(format_output(
+                        opts.json,
+                        json!({
+                            "path": req_path,
+                            "size": data.len(),
+                            "content": text_out,
+                            "block_verifications": tel.block_verifications,
+                            "data_bytes_read": tel.data_bytes_read,
+                        }),
+                        text_out,
+                    ))
+                }
+                other => Err(FsError::InvalidArgument(format!(
+                    "unknown image mount op {other:?}"
+                ))),
+            }
+        }
+        other => Err(FsError::InvalidArgument(format!(
+            "unknown image subcommand {other:?}"
+        ))),
+    }
+}
+
+fn resolve_lower_path(lower: &dyn FrozenLower, path: &str) -> FsResult<fs_core::InodeId> {
+    let mut cur = lower.root_inode();
+    for seg in path.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if seg == ".." {
+            return Err(FsError::NamespaceEscape(".. not permitted".into()));
+        }
+        cur = lower.lookup(cur, seg)?.ok_or(FsError::NotFound)?;
+    }
+    Ok(cur)
+}
+
+fn execute_backup_command(opts: &CliGlobalOpts, args: &[String]) -> FsResult<String> {
+    let sub = args
+        .first()
+        .map(|s| s.as_str())
+        .ok_or_else(|| FsError::InvalidArgument("missing backup subcommand".into()))?;
+    let rest = &args[1..];
+    match sub {
+        "create" => {
+            let mut layout_str: Option<String> = None;
+            let mut overwrite = false;
+            let mut free = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--layout" => {
+                        i += 1;
+                        layout_str = Some(
+                            rest.get(i)
+                                .ok_or_else(|| FsError::InvalidArgument("missing --layout value".into()))?
+                                .clone(),
+                        );
+                    }
+                    "--overwrite" => overwrite = true,
+                    other => free.push(other.to_string()),
+                }
+                i += 1;
+            }
+            let layout = match layout_str.as_deref() {
+                Some(s) => parse_backup_layout(s)?,
+                None => match (opts.backend.as_str(), opts.meta.as_str()) {
+                    ("pack", "route-c") => BackupLayoutKind::RouteCPack,
+                    ("pack", _) => BackupLayoutKind::RouteDPack,
+                    ("local-dir", "route-c") => BackupLayoutKind::RouteCLocalDir,
+                    ("local-dir", _) => BackupLayoutKind::RouteDLocalDir,
+                    ("dual-region", _) => BackupLayoutKind::DualRegionImage,
+                    ("redb-single", _) => BackupLayoutKind::RedbSingleFile,
+                    other => {
+                        return Err(FsError::InvalidArgument(format!(
+                            "cannot infer backup layout from {other:?}; pass --layout"
+                        )));
+                    }
+                },
+            };
+            let out_dir = PathBuf::from(
+                free.first()
+                    .ok_or_else(|| FsError::InvalidArgument("missing backup output dir".into()))?,
+            );
+            let manifest = create_native_backup_overwrite(
+                &opts.pool_path,
+                layout,
+                &out_dir,
+                None,
+                overwrite,
+            )?;
+            Ok(format_output(
+                opts.json,
+                json!({ "manifest": manifest }),
+                format!(
+                    "created native backup at {} ({} artifacts, durable_rev={})",
+                    out_dir.display(),
+                    manifest.artifacts.len(),
+                    manifest.durable_revision
+                ),
+            ))
+        }
+        "verify" => {
+            let dir = PathBuf::from(
+                rest.first()
+                    .ok_or_else(|| FsError::InvalidArgument("missing backup dir".into()))?,
+            );
+            let rep = verify_native_backup(&dir)?;
+            Ok(format_output(
+                opts.json,
+                json!({ "verify": rep }),
+                format!(
+                    "verified backup {} ({} artifacts, {} bytes)",
+                    dir.display(),
+                    rep.verified_artifacts,
+                    rep.total_bytes
+                ),
+            ))
+        }
+        "restore" => {
+            let mut overwrite = false;
+            let mut free = Vec::new();
+            for arg in rest {
+                if arg == "--overwrite" {
+                    overwrite = true;
+                } else {
+                    free.push(arg.clone());
+                }
+            }
+            if free.len() < 2 {
+                return Err(FsError::InvalidArgument(
+                    "usage: backup restore [--overwrite] <BACKUP_DIR> <TARGET_POOL_PATH>".into(),
+                ));
+            }
+            let backup_dir = PathBuf::from(&free[0]);
+            let target = PathBuf::from(&free[1]);
+            let manifest = restore_native_backup(&backup_dir, &target, overwrite)?;
+            Ok(format_output(
+                opts.json,
+                json!({ "restored": target.display().to_string(), "manifest": manifest }),
+                format!(
+                    "restored backup {} to {} ({} artifacts)",
+                    backup_dir.display(),
+                    target.display(),
+                    manifest.artifacts.len()
+                ),
+            ))
+        }
+        other => Err(FsError::InvalidArgument(format!(
+            "unknown backup subcommand {other:?}"
+        ))),
+    }
+}
+
 const HELP_TEXT: &str = "\
 fs-cli — HoopaFS Embedded Kernel CLI (daemon-free)
 Global flags:
@@ -581,4 +1123,10 @@ Commands:
   fs mkdir|write|read|stat|ls|rm|rmdir|mv|symlink|readlink|truncate|link ...
   batch <JSON_FILE_OR_ARRAY>
   watch <FROM_SEQ>
-  gc | compact <SEGMENT_ID> | scrub";
+  gc | compact <SEGMENT_ID> | scrub
+  image export --scope <snapshot|branch|volume|pool|workspace|dir> [--id <ID>] [--src <DIR>] [--portability native|portable] [--strict-git] <OUT_PFS>
+  image inspect <PFS> | image verify <PFS>
+  image restore <--target-dir <DIR>|--to-pool> [--selector <SEL>] [--portability native|portable] [--strict-git] [--overwrite] <PFS>
+  image mount [--selector <SEL>] <PFS> <ls|cat|stat> <PATH>
+  backup create [--layout <route-d-pack|route-d-dir|route-c-pack|route-c-dir|dual-region|redb-single>] [--overwrite] <BACKUP_DIR>
+  backup verify <BACKUP_DIR> | backup restore [--overwrite] <BACKUP_DIR> <TARGET_POOL_PATH>";
