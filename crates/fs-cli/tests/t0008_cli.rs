@@ -139,17 +139,21 @@ fn fs_cli_end_to_end_and_pool_lock_contention() {
     assert_eq!(c, 0, "read failed: {err}");
     assert_eq!(out.trim(), "world");
 
-    // link() returns ENOTSUP (exit code 12)
-    let (c, _, err) = run_cli(&[
+    // link() creates a real hardlink (FS-009) and increments nlink to 2
+    let (c, out, err) = run_cli(&[
         "--pool",
         pool_str,
+        "--json",
         "fs",
         "link",
         "/code/hello.txt",
         "/code/hard.txt",
     ]);
-    assert_eq!(c, 12);
-    assert!(err.contains("ENOTSUP") || err.contains("not supported"));
+    assert_eq!(c, 0, "fs link failed: {err}");
+    assert!(out.contains("/code/hard.txt"));
+    let (c, st_out, err) = run_cli(&["--pool", pool_str, "--json", "fs", "stat", "/code/hello.txt"]);
+    assert_eq!(c, 0, "stat failed: {err}");
+    assert!(st_out.contains("\"nlink\": 2"));
 
     // apply_batch via JSON
     let batch_json = r#"[{"WriteFile":{"path":"/code/a.txt","data":[65,66]}},{"WriteFile":{"path":"/code/b.txt","data":[67,68]}}]"#;
@@ -240,4 +244,102 @@ fn fs_cli_end_to_end_and_pool_lock_contention() {
     assert_ne!(c, 0);
     assert!(err.contains("16384") || err.contains("hard ceiling"));
     let _ = FsError::NotFound;
+}
+
+
+#[test]
+fn fs_cli_stage4_posix_ext_passthrough_and_throttle() {
+    let dir = tempdir().unwrap();
+    let pool_dir = dir.path().join("s4_pool");
+    let pool_str = pool_dir.to_str().unwrap();
+
+    assert_eq!(run_cli(&["--pool", pool_str, "pool", "init"]).0, 0);
+    assert_eq!(run_cli(&["--pool", pool_str, "vol", "init", "1"]).0, 0);
+
+    let payload = "A".repeat(16 * 1024);
+    assert_eq!(
+        run_cli(&["--pool", pool_str, "fs", "write", "/sparse.bin", &payload]).0,
+        0
+    );
+    let (c, out, err) = run_cli(&[
+        "--pool",
+        pool_str,
+        "--json",
+        "fs",
+        "punch-hole",
+        "/sparse.bin",
+        "4096",
+        "8192",
+    ]);
+    assert_eq!(c, 0, "punch-hole failed: {err}");
+    assert!(out.contains("\"offset\": 4096"));
+
+    // Xattr lifecycle via CLI
+    assert_eq!(
+        run_cli(&[
+            "--pool",
+            pool_str,
+            "fs",
+            "xattr",
+            "set",
+            "/sparse.bin",
+            "user.tag",
+            "v1"
+        ])
+        .0,
+        0
+    );
+    let (c, out, _) = run_cli(&[
+        "--pool",
+        pool_str,
+        "--json",
+        "fs",
+        "xattr",
+        "get",
+        "/sparse.bin",
+        "user.tag",
+    ]);
+    assert_eq!(c, 0);
+    assert!(out.contains("\"value_utf8\": \"v1\""));
+    let (c, list_out, _) = run_cli(&["--pool", pool_str, "--json", "fs", "xattr", "list", "/sparse.bin"]);
+    assert_eq!(c, 0);
+    assert!(list_out.contains("user.tag"));
+    assert_eq!(
+        run_cli(&[
+            "--pool",
+            pool_str,
+            "fs",
+            "xattr",
+            "rm",
+            "/sparse.bin",
+            "user.tag"
+        ])
+        .0,
+        0
+    );
+
+    // Passthrough CLI subcommands
+    let host_root = dir.path().join("host_root");
+    std::fs::create_dir_all(&host_root).unwrap();
+    let root_str = host_root.to_str().unwrap();
+
+    let (c, cap_out, err) = run_cli(&["--json", "passthrough", root_str, "capabilities"]);
+    assert_eq!(c, 0, "passthrough capabilities failed: {err}");
+    assert!(cap_out.contains("\"supports_versioning\": false"));
+    assert_eq!(
+        run_cli(&["passthrough", root_str, "write", "/pt.txt", "pt-hello"]).0,
+        0
+    );
+    let (c, pt_read, _) = run_cli(&["passthrough", root_str, "read", "/pt.txt"]);
+    assert_eq!(c, 0);
+    assert_eq!(pt_read.trim(), "pt-hello");
+    assert_eq!(
+        run_cli(&["passthrough", root_str, "link", "/pt.txt", "/pt2.txt"]).0,
+        0
+    );
+    let (c, pt_stat, _) = run_cli(&["--json", "passthrough", root_str, "stat", "/pt2.txt"]);
+    assert_eq!(c, 0);
+    assert!(pt_stat.contains("\"nlink\": 2"));
+    // Hardlink visibility in host filesystem
+    assert_eq!(std::fs::read_to_string(host_root.join("pt2.txt")).unwrap(), "pt-hello");
 }

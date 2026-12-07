@@ -256,6 +256,7 @@ dependencies = [
  "bytes",
  "fs-core",
  "fs-image",
+ "fs-platform",
  "fs-storage",
  "serde",
  "serde_json",

@@ -1,10 +1,11 @@
 use fs_core::{
-    BatchOp, BranchId, CapabilitySet, CommitId, DurabilityMode, FilesystemProfile, FsError,
-    FsResult, HoopaCore, INLINE_THRESHOLD_DEFAULT, LayoutConfig,
-    PACK_SEGMENT_SIZE_DEFAULT, PoolId, PoolReservesConfig, PortabilityProfile, QuotaConfig,
-    ROOT_INODE_ID, Session, SessionId, SnapshotId, VolumeId, Workspace, WorkspaceId, now_unix_ns,
+    BatchOp, BranchId, CapabilitySet, CommitId, DurabilityMode, FilesystemProfile,
+    FilesystemProvider, FrozenLower, FsError, FsResult, HoopaCore, INLINE_THRESHOLD_DEFAULT,
+    LayoutConfig, NodeKind, PACK_SEGMENT_SIZE_DEFAULT, PoolId, PoolReservesConfig,
+    PortabilityProfile, QuotaConfig, ROOT_INODE_ID, Session, SessionId, SnapshotId,
+    ThrottleConfig, ThrottleMode, VolumeId, Workspace, WorkspaceId, XattrSetFlags, now_unix_ns,
 };
-use fs_core::{FrozenLower, NodeKind};
+use fs_platform::{ContainmentPolicy, PassthroughConfig, PassthroughProvider};
 use fs_image::{
     BackupLayoutKind, ExportOptions, ImageViewSelector, PortableImageLower, RestoreOptions,
     create_native_backup_overwrite, export_branch, export_directory, export_pool,
@@ -25,6 +26,10 @@ pub struct CliGlobalOpts {
     pub vol_id: u64,
     pub branch: String,
     pub json: bool,
+    pub throttle_iops: Option<u64>,
+    pub throttle_bps: Option<u64>,
+    pub throttle_mode: String,
+    pub throttle_deadline_ms: u64,
 }
 
 impl Default for CliGlobalOpts {
@@ -38,6 +43,10 @@ impl Default for CliGlobalOpts {
             vol_id: 1,
             branch: "main".into(),
             json: false,
+            throttle_iops: None,
+            throttle_bps: None,
+            throttle_mode: "reject".into(),
+            throttle_deadline_ms: 100,
         }
     }
 }
@@ -97,7 +106,7 @@ fn build_storage_kind(opts: &CliGlobalOpts) -> FsResult<StorageBackendKind> {
 fn open_cli_core(opts: &CliGlobalOpts) -> FsResult<HoopaCore> {
     let (profile, durability) = parse_profile(&opts.profile)?;
     let kind = build_storage_kind(opts)?;
-    open_pool(
+    let core = open_pool(
         kind,
         PoolOpenOptions {
             pool_id: PoolId(1),
@@ -110,7 +119,27 @@ fn open_cli_core(opts: &CliGlobalOpts) -> FsResult<HoopaCore> {
             },
             l1_cache_bytes: 16 * 1024 * 1024,
         },
-    )
+    )?;
+    if opts.throttle_iops.is_some() || opts.throttle_bps.is_some() {
+        let mode = match opts.throttle_mode.as_str() {
+            "reject" => ThrottleMode::Reject,
+            "throttle" | "bounded" => ThrottleMode::BoundedThrottle {
+                deadline_ms: opts.throttle_deadline_ms,
+            },
+            other => {
+                return Err(FsError::InvalidArgument(format!(
+                    "unknown --throttle-mode {other:?}"
+                )));
+            }
+        };
+        core.throttle().set_pool_limit(Some(ThrottleConfig {
+            total_iops: opts.throttle_iops,
+            total_bps: opts.throttle_bps,
+            mode,
+            ..Default::default()
+        }));
+    }
+    Ok(core)
 }
 
 fn resolve_branch_and_ctx(
@@ -202,6 +231,36 @@ pub fn run_cli_args(args: &[String]) -> Result<String, (i32, String)> {
             "--json" => {
                 opts.json = true;
             }
+            "--throttle-iops" => {
+                i += 1;
+                let v = args.get(i).ok_or((2, "missing --throttle-iops value".into()))?;
+                opts.throttle_iops = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| (2, format!("invalid --throttle-iops {:?}", v)))?,
+                );
+            }
+            "--throttle-bps" => {
+                i += 1;
+                let v = args.get(i).ok_or((2, "missing --throttle-bps value".into()))?;
+                opts.throttle_bps = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| (2, format!("invalid --throttle-bps {:?}", v)))?,
+                );
+            }
+            "--throttle-mode" => {
+                i += 1;
+                opts.throttle_mode = args
+                    .get(i)
+                    .ok_or((2, "missing --throttle-mode value".into()))?
+                    .clone();
+            }
+            "--throttle-deadline-ms" => {
+                i += 1;
+                let v = args.get(i).ok_or((2, "missing --throttle-deadline-ms value".into()))?;
+                opts.throttle_deadline_ms = v
+                    .parse::<u64>()
+                    .map_err(|_| (2, format!("invalid --throttle-deadline-ms {:?}", v)))?;
+            }
             "--help" | "-h" => {
                 return Ok(HELP_TEXT.to_string());
             }
@@ -226,6 +285,9 @@ pub fn run_cli_args(args: &[String]) -> Result<String, (i32, String)> {
                 FsError::CapabilityUnsupported(_) => 15,
                 FsError::CorruptionDetected(_) => 16,
                 FsError::PortabilityViolation(_) => 17,
+                FsError::RateLimited(_) => 18,
+                FsError::WouldBlock(_) => 19,
+                FsError::TooManyLinks => 20,
                 _ => 1,
             };
             let msg = if opts.json {
@@ -246,6 +308,7 @@ fn execute_command(opts: &CliGlobalOpts, pos: &[String]) -> FsResult<String> {
     match pos.first().map(|s| s.as_str()) {
         Some("image") => return execute_image_command(opts, &pos[1..]),
         Some("backup") => return execute_backup_command(opts, &pos[1..]),
+        Some("passthrough") => return execute_passthrough_command(opts, &pos[1..]),
         _ => {}
     }
     let core = open_cli_core(opts)?;
@@ -505,8 +568,74 @@ fn execute_command(opts: &CliGlobalOpts, pos: &[String]) -> FsResult<String> {
         }
         ["fs", "link", src, dst] => {
             let (ws, sess) = resolve_branch_and_ctx(&core, opts)?;
-            core.fs().link(&ws, &sess, src, dst)?;
-            unreachable!()
+            core.fs().as_ref().link(&ws, &sess, src, dst)?;
+            Ok(format_output(
+                opts.json,
+                json!({ "existing": src, "new_path": dst }),
+                format!("linked {} -> {}", dst, src),
+            ))
+        }
+        ["fs", "punch-hole", path, offset_str, len_str] => {
+            let offset = offset_str
+                .parse::<u64>()
+                .map_err(|_| FsError::InvalidArgument("invalid punch-hole offset".into()))?;
+            let len = len_str
+                .parse::<u64>()
+                .map_err(|_| FsError::InvalidArgument("invalid punch-hole len".into()))?;
+            let (ws, sess) = resolve_branch_and_ctx(&core, opts)?;
+            core.fs()
+                .as_ref()
+                .punch_hole(&ws, &sess, path, offset, len, now)?;
+            Ok(format_output(
+                opts.json,
+                json!({ "path": path, "offset": offset, "len": len }),
+                format!("punched hole in {} at offset={} len={}", path, offset, len),
+            ))
+        }
+        ["fs", "xattr", "get", path, name] => {
+            let (ws, sess) = resolve_branch_and_ctx(&core, opts)?;
+            let val = core.fs().as_ref().getxattr(&ws, &sess, path, name)?;
+            let text_val = String::from_utf8_lossy(&val).to_string();
+            Ok(format_output(
+                opts.json,
+                json!({ "path": path, "name": name, "value_bytes": val, "value_utf8": text_val }),
+                text_val,
+            ))
+        }
+        ["fs", "xattr", "set", path, name, value] => {
+            let (ws, sess) = resolve_branch_and_ctx(&core, opts)?;
+            core.fs().as_ref().setxattr(
+                &ws,
+                &sess,
+                path,
+                name,
+                value.as_bytes(),
+                XattrSetFlags::Default,
+                now,
+            )?;
+            Ok(format_output(
+                opts.json,
+                json!({ "path": path, "name": name, "len": value.len() }),
+                format!("set xattr {} on {} ({} bytes)", name, path, value.len()),
+            ))
+        }
+        ["fs", "xattr", "list", path] => {
+            let (ws, sess) = resolve_branch_and_ctx(&core, opts)?;
+            let names = core.fs().as_ref().listxattr(&ws, &sess, path)?;
+            Ok(format_output(
+                opts.json,
+                json!({ "path": path, "names": names }),
+                names.join("\n"),
+            ))
+        }
+        ["fs", "xattr", "rm", path, name] => {
+            let (ws, sess) = resolve_branch_and_ctx(&core, opts)?;
+            core.fs().as_ref().removexattr(&ws, &sess, path, name, now)?;
+            Ok(format_output(
+                opts.json,
+                json!({ "path": path, "removed": name }),
+                format!("removed xattr {} on {}", name, path),
+            ))
         }
         ["batch", json_or_file] => {
             let (ws, sess) = resolve_branch_and_ctx(&core, opts)?;
@@ -1103,6 +1232,171 @@ fn execute_backup_command(opts: &CliGlobalOpts, args: &[String]) -> FsResult<Str
     }
 }
 
+fn execute_passthrough_command(opts: &CliGlobalOpts, args: &[String]) -> FsResult<String> {
+    let mut policy = ContainmentPolicy::BestEffort;
+    let mut free = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--strict" => policy = ContainmentPolicy::StrictKernelContainment,
+            "--best-effort" => policy = ContainmentPolicy::BestEffort,
+            _ => free.push(arg.clone()),
+        }
+    }
+    if free.len() < 2 {
+        return Err(FsError::InvalidArgument(
+            "usage: passthrough <HOST_ROOT> [--strict|--best-effort] <capabilities|stat|ls|read|write|link|punch-hole|xattr ...>".into(),
+        ));
+    }
+    let root_path = PathBuf::from(&free[0]);
+    let core = open_pool(
+        StorageBackendKind::Memory,
+        PoolOpenOptions {
+            pool_id: PoolId(1),
+            profile: FilesystemProfile::EphemeralAgent,
+            durability: DurabilityMode::Volatile,
+            reserves: PoolReservesConfig::default(),
+            layout: LayoutConfig::default(),
+            l1_cache_bytes: 4 * 1024 * 1024,
+        },
+    )?;
+    if opts.throttle_iops.is_some() || opts.throttle_bps.is_some() {
+        core.throttle().set_pool_limit(Some(ThrottleConfig {
+            total_iops: opts.throttle_iops,
+            total_bps: opts.throttle_bps,
+            mode: ThrottleMode::Reject,
+            ..Default::default()
+        }));
+    }
+    let pt = PassthroughProvider::open_with_core(
+        PassthroughConfig {
+            root_path,
+            containment_policy: policy,
+            xattr_limits: Default::default(),
+        },
+        &core,
+    )?;
+    let ws_id = WorkspaceId(1);
+    let ws = core.open_workspace(
+        ws_id,
+        VolumeId(0),
+        BranchId(0),
+        ROOT_INODE_ID,
+        PortabilityProfile::Native,
+        CapabilitySet::read_write(),
+        QuotaConfig::default(),
+        true,
+    );
+    let sess = core.new_session(SessionId(1), ws_id, "fs-cli-passthrough");
+    let now = now_unix_ns();
+    let sub: Vec<&str> = free[1..].iter().map(|s| s.as_str()).collect();
+    match sub.as_slice() {
+        ["capabilities"] => {
+            let caps = pt.capabilities();
+            let level = caps.containment_level;
+            Ok(format_output(
+                opts.json,
+                json!({ "containment_level": level, "capabilities": caps }),
+                format!("containment_level={:?} versioning={}", level, caps.supports_versioning),
+            ))
+        }
+        ["stat", path] => {
+            let st = pt.stat(&ws, &sess, path)?;
+            Ok(format_output(
+                opts.json,
+                json!({ "stat": st }),
+                format!("inode={} kind={:?} size={} nlink={}", st.id.0, st.kind, st.size, st.nlink),
+            ))
+        }
+        ["ls", path] => {
+            let page = pt.readdir(&ws, &sess, path, None, 1000)?;
+            Ok(format_output(
+                opts.json,
+                json!({ "entries": page.entries }),
+                page.entries
+                    .iter()
+                    .map(|e| format!("{}\t{}", e.inode_id.0, e.name))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ))
+        }
+        ["read", path] => {
+            let data = pt.read_file(&ws, &sess, path)?;
+            let text = String::from_utf8_lossy(&data).to_string();
+            Ok(format_output(
+                opts.json,
+                json!({ "path": path, "size": data.len(), "content": text }),
+                text,
+            ))
+        }
+        ["write", path, text] => {
+            pt.write_file(&ws, &sess, path, text.as_bytes(), now)?;
+            Ok(format_output(
+                opts.json,
+                json!({ "path": path, "bytes": text.len() }),
+                format!("wrote {} bytes to {}", text.len(), path),
+            ))
+        }
+        ["link", src, dst] => {
+            pt.link(&ws, &sess, src, dst)?;
+            Ok(format_output(
+                opts.json,
+                json!({ "existing": src, "new_path": dst }),
+                format!("linked {} -> {}", dst, src),
+            ))
+        }
+        ["punch-hole", path, offset_str, len_str] => {
+            let offset = offset_str
+                .parse::<u64>()
+                .map_err(|_| FsError::InvalidArgument("invalid punch-hole offset".into()))?;
+            let len = len_str
+                .parse::<u64>()
+                .map_err(|_| FsError::InvalidArgument("invalid punch-hole len".into()))?;
+            pt.punch_hole(&ws, &sess, path, offset, len, now)?;
+            Ok(format_output(
+                opts.json,
+                json!({ "path": path, "offset": offset, "len": len }),
+                format!("punched hole in {} at offset={} len={}", path, offset, len),
+            ))
+        }
+        ["xattr", "get", path, name] => {
+            let val = pt.getxattr(&ws, &sess, path, name)?;
+            let text_val = String::from_utf8_lossy(&val).to_string();
+            Ok(format_output(
+                opts.json,
+                json!({ "path": path, "name": name, "value_bytes": val, "value_utf8": text_val }),
+                text_val,
+            ))
+        }
+        ["xattr", "set", path, name, value] => {
+            pt.setxattr(&ws, &sess, path, name, value.as_bytes(), XattrSetFlags::Default, now)?;
+            Ok(format_output(
+                opts.json,
+                json!({ "path": path, "name": name, "len": value.len() }),
+                format!("set xattr {} on {} ({} bytes)", name, path, value.len()),
+            ))
+        }
+        ["xattr", "list", path] => {
+            let names = pt.listxattr(&ws, &sess, path)?;
+            Ok(format_output(
+                opts.json,
+                json!({ "path": path, "names": names }),
+                names.join("\n"),
+            ))
+        }
+        ["xattr", "rm", path, name] => {
+            pt.removexattr(&ws, &sess, path, name, now)?;
+            Ok(format_output(
+                opts.json,
+                json!({ "path": path, "removed": name }),
+                format!("removed xattr {} on {}", name, path),
+            ))
+        }
+        other => Err(FsError::InvalidArgument(format!(
+            "unknown passthrough subcommand {other:?}"
+        ))),
+    }
+}
+
 const HELP_TEXT: &str = "\
 fs-cli — HoopaFS Embedded Kernel CLI (daemon-free)
 Global flags:
@@ -1114,13 +1408,18 @@ Global flags:
   --vol <ID>                 Target volume ID (default: 1)
   --branch <NAME|ID>         Target branch name or ID (default: main)
   --json                     Emit JSON output
+  --throttle-iops <N>        Total IOPS quota
+  --throttle-bps <N>         Total bandwidth quota in bytes/sec
+  --throttle-mode <MODE>     reject | throttle
+  --throttle-deadline-ms <MS> Wait deadline for bounded throttle mode (default: 100)
 Commands:
   pool init | pool info
   vol init <VOL_ID>
   branch list | branch create <NAME> <COMMIT_ID> | branch clone <NAME> <SNAP_ID> | branch rollback <COMMIT_ID>
   snap create <NAME> | snap list | snap delete <SNAP_ID>
   checkpoint info
-  fs mkdir|write|read|stat|ls|rm|rmdir|mv|symlink|readlink|truncate|link ...
+  fs mkdir|write|read|stat|ls|rm|rmdir|mv|symlink|readlink|truncate|link|punch-hole|xattr ...
+  passthrough <HOST_ROOT> [--strict|--best-effort] <capabilities|stat|ls|read|write|link|punch-hole|xattr ...>
   batch <JSON_FILE_OR_ARRAY>
   watch <FROM_SEQ>
   gc | compact <SEGMENT_ID> | scrub
