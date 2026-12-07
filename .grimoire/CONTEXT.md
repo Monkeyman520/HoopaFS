@@ -110,13 +110,13 @@
   - depends on StoragePool
 
 ### LiveImage
-- **Definition:** A single-file read-write mountable filesystem container (`work.img`), evaluated in Stage 0 between `redb` single-file strict inline mode and a lightweight dual-region single-file container.
+- **Definition:** A single-file read-write mountable filesystem container (`work.img`); frozen primary layout is `DualRegionContainer` (crash-safe double-buffered Region A superblock/metadata index + Region B sequential append-only blob log), with `redb` single-file (`ST-005`) retained only under a strict `1 KiB` default / `16 KiB` hard-ceiling inline threshold.
 - **Synonyms:** work.img
 - **Relationships:**
   - implements StoragePool
 
 ### PortableImage
-- **Definition:** An engine-independent self-contained logical image (`work.pfs`) with Header, Manifest, Logical Metadata, Data Segments, BLAKE3 Merkle tree (64 KiB block candidate) and Random Access Index, and Footer, supporting `Lazy Mount` with `O(log N)` on-demand integrity verification, writable overlay, and cross-backend restore.
+- **Definition:** An engine-independent self-contained logical image (`work.pfs`) with Header, Manifest, Logical Metadata, Data Segments, frozen `64 KiB` BLAKE3 Merkle tree and Random Access Index, and Footer, supporting `Lazy Mount` with `O(log N)` on-demand integrity verification, writable overlay, and cross-backend restore.
 - **Synonyms:** work.pfs
 - **Relationships:**
   - references Snapshot
@@ -132,3 +132,17 @@
 - **Definition:** A bounded transaction payload carrying read set, predicates (non-existent dentry, empty-dir rmdir, rename cycle check), version/epoch checks, write set, and `Operation ID` for idempotent status lookup on `Unknown` commit outcomes.
 - **Relationships:**
   - belongs to TransactionGroup
+
+### FilesystemProfile
+- **Definition:** A named configuration profile (`CFG-001`, covering `Ephemeral Agent`, `Portable Workspace`, `Durable Storage`, `High-throughput Data`, `Remote Workspace`, and `Secure Workspace`) validated upfront against backend `Capability` contracts with zero silent durability downgrade (`INV-025`).
+- **Synonyms:** Profile, CFG-001
+- **Relationships:**
+  - references StoragePool
+  - references FilesystemProvider
+
+### ChangeFeed
+- **Definition:** A bounded ordered per-`Branch` commit change journal (`EVT-001`) recorded on commit publication and queried via `watch_commits(branch, from_rev)`, returning `Resync Required` upon cursor expiration or `Rollback` (`INV-027`).
+- **Synonyms:** Ordered Branch Change Feed, EVT-001
+- **Relationships:**
+  - belongs to Branch
+  - references Commit
