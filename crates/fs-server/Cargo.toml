@@ -1,0 +1,27 @@
+[package]
+name = "fs-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fs-server"
+path = "src/main.rs"
+
+[dependencies]
+fs-core.workspace = true
+fs-storage.workspace = true
+fs-platform.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tower.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+blake3.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

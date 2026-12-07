@@ -1,0 +1,300 @@
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use fs_core::{
+    CapabilitySet, OverlayCopyUpMode, PortabilityProfile, QuotaConfig, VolumeId, WorkspaceId,
+};
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::Arc;
+
+use crate::fuse_mgr::MountFuseReq;
+use crate::http::middleware::{ApiError, auth_admin};
+use crate::state::DaemonState;
+use crate::workspace_registry::{
+    CreateManagedWorkspaceReq, CreateOverlayWorkspaceReq, OverlayLowerSpec,
+};
+
+#[derive(Deserialize)]
+pub struct InitVolumeReq {
+    pub volume_id: u64,
+    pub root_mode: Option<u32>,
+}
+
+#[derive(Deserialize)]
+pub struct CreateWorkspaceBody {
+    pub workspace_id: Option<u64>,
+    pub volume_id: u64,
+    pub branch_id: u64,
+    #[serde(default)]
+    pub portable: bool,
+    pub capabilities: Option<CapabilitySet>,
+    pub quota: Option<QuotaConfig>,
+    #[serde(default)]
+    pub ephemeral: bool,
+}
+
+#[derive(Deserialize)]
+pub struct CreateOverlayBody {
+    pub workspace_id: Option<u64>,
+    pub upper_volume_id: Option<u64>,
+    pub lower: OverlayLowerSpec,
+    #[serde(default)]
+    pub full_copy_up: bool,
+    #[serde(default)]
+    pub portable: bool,
+    pub capabilities: Option<CapabilitySet>,
+    pub quota: Option<QuotaConfig>,
+    #[serde(default)]
+    pub ephemeral: bool,
+}
+
+#[derive(Deserialize)]
+pub struct IssueTokenBody {
+    pub workspace_id: u64,
+    pub capabilities: Option<CapabilitySet>,
+    pub caller_identity: String,
+    pub ttl_secs: Option<u64>,
+}
+
+pub async fn health(State(state): State<Arc<DaemonState>>, headers: HeaderMap) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "workspaces": state.workspaces.list().len(),
+            "fuse_mounts": state.fuse_mgr.list().len(),
+            "blocking_permits_available": state.dispatcher.available_permits(),
+        })),
+    )
+        .into_response()
+}
+
+pub async fn init_volume(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<InitVolumeReq>,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    let st = Arc::clone(&state);
+    match state
+        .dispatcher
+        .run(move || {
+            let (br, commit) = st
+                .core
+                .init_volume(VolumeId(req.volume_id), req.root_mode.unwrap_or(0o755))?;
+            Ok(json!({
+                "volume_id": req.volume_id,
+                "branch_id": br.0,
+                "commit_id": commit.0,
+            }))
+        })
+        .await
+    {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => ApiError(e).into_response(),
+    }
+}
+
+pub async fn list_workspaces(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    (StatusCode::OK, Json(state.workspaces.list())).into_response()
+}
+
+pub async fn create_workspace(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateWorkspaceBody>,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    let st = Arc::clone(&state);
+    match state
+        .dispatcher
+        .run(move || {
+            let entry = st.workspaces.create_managed(CreateManagedWorkspaceReq {
+                workspace_id: req.workspace_id,
+                volume_id: req.volume_id,
+                branch_id: req.branch_id,
+                portability: if req.portable {
+                    PortabilityProfile::Portable
+                } else {
+                    PortabilityProfile::Native
+                },
+                capabilities: req.capabilities.unwrap_or_else(CapabilitySet::read_write),
+                quota: req.quota.unwrap_or_default(),
+                ephemeral: req.ephemeral,
+            })?;
+            Ok(json!({
+                "workspace_id": entry.workspace.id.0,
+                "volume_id": entry.workspace.volume_id.0,
+                "branch_id": entry.workspace.branch_id.0,
+            }))
+        })
+        .await
+    {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => ApiError(e).into_response(),
+    }
+}
+
+pub async fn create_overlay(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateOverlayBody>,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    let st = Arc::clone(&state);
+    match state
+        .dispatcher
+        .run(move || {
+            let entry = st.workspaces.create_overlay(CreateOverlayWorkspaceReq {
+                workspace_id: req.workspace_id,
+                upper_volume_id: req.upper_volume_id,
+                lower: req.lower,
+                copy_up_mode: if req.full_copy_up {
+                    OverlayCopyUpMode::FullCopyUp
+                } else {
+                    OverlayCopyUpMode::ExtentCopyUp
+                },
+                portability: if req.portable {
+                    PortabilityProfile::Portable
+                } else {
+                    PortabilityProfile::Native
+                },
+                capabilities: req.capabilities.unwrap_or_else(CapabilitySet::read_write),
+                quota: req.quota.unwrap_or_default(),
+                ephemeral: req.ephemeral,
+            })?;
+            Ok(json!({
+                "workspace_id": entry.workspace.id.0,
+                "volume_id": entry.workspace.volume_id.0,
+                "branch_id": entry.workspace.branch_id.0,
+                "lower_origin": entry.lower_origin,
+            }))
+        })
+        .await
+    {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => ApiError(e).into_response(),
+    }
+}
+
+pub async fn delete_workspace(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    match state.workspaces.remove(WorkspaceId(id)) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "removed": id }))).into_response(),
+        Err(e) => ApiError(e).into_response(),
+    }
+}
+
+pub async fn issue_token(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<IssueTokenBody>,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    if let Err(e) = state.workspaces.get(WorkspaceId(req.workspace_id)) {
+        return ApiError(e).into_response();
+    }
+    let issued = state.tokens.issue_with_ttl(
+        WorkspaceId(req.workspace_id),
+        req.capabilities.unwrap_or_else(CapabilitySet::read_write),
+        req.caller_identity,
+        req.ttl_secs.map(std::time::Duration::from_secs),
+    );
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "token_id": issued.token_id,
+            "token": issued.secret,
+            "workspace_id": issued.workspace_id.0,
+            "session_id": issued.session_id.0,
+        })),
+    )
+        .into_response()
+}
+
+pub async fn revoke_token(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    match state.tokens.revoke(id) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "revoked_token_id": id }))).into_response(),
+        Err(e) => ApiError(e).into_response(),
+    }
+}
+
+pub async fn list_fuse_mounts(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    (StatusCode::OK, Json(state.fuse_mgr.list())).into_response()
+}
+
+pub async fn mount_fuse(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<MountFuseReq>,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    let st = Arc::clone(&state);
+    match state
+        .dispatcher
+        .run(move || st.fuse_mgr.mount(req))
+        .await
+    {
+        Ok(info) => (StatusCode::CREATED, Json(info)).into_response(),
+        Err(e) => ApiError(e).into_response(),
+    }
+}
+
+pub async fn unmount_fuse(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    let st = Arc::clone(&state);
+    match state
+        .dispatcher
+        .run(move || st.fuse_mgr.unmount(id))
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(json!({ "unmounted": id }))).into_response(),
+        Err(e) => ApiError(e).into_response(),
+    }
+}

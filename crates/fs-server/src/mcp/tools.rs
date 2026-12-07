@@ -1,0 +1,357 @@
+use fs_core::{
+    BatchOp, BranchId, CapabilitySet, ChangeSummary, CheckpointId, CommitId, FsError, FsResult,
+    RequiredCap, VolumeId, Workspace, now_unix_ns,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+use crate::auth::TokenPrincipal;
+use crate::mcp::protocol::{McpToolDef, McpToolResult};
+use crate::state::DaemonState;
+
+pub fn effective_workspace(base: &Workspace, principal: &TokenPrincipal) -> Workspace {
+    let mut ws = base.clone();
+    ws.capabilities = CapabilitySet {
+        read: base.capabilities.read && principal.capabilities.read,
+        write: base.capabilities.write && principal.capabilities.write,
+        create: base.capabilities.create && principal.capabilities.create,
+        delete: base.capabilities.delete && principal.capabilities.delete,
+        version_admin: base.capabilities.version_admin && principal.capabilities.version_admin,
+    };
+    ws
+}
+
+pub fn list_tools() -> Vec<McpToolDef> {
+    vec![
+        tool("read_file", "Read a file inside the bound workspace", json!({
+            "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"]
+        })),
+        tool("write_file", "Write a file inside the bound workspace", json!({
+            "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } }, "required": ["path", "content"]
+        })),
+        tool("stat", "Stat a path inside the bound workspace", json!({
+            "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"]
+        })),
+        tool("list_dir", "List directory entries inside the bound workspace", json!({
+            "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"]
+        })),
+        tool("mkdir", "Create a directory", json!({
+            "type": "object", "properties": { "path": { "type": "string" }, "mode": { "type": "integer" } }, "required": ["path"]
+        })),
+        tool("unlink", "Unlink a file or symlink", json!({
+            "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"]
+        })),
+        tool("rmdir", "Remove an empty directory", json!({
+            "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"]
+        })),
+        tool("rename", "Rename a file or directory", json!({
+            "type": "object", "properties": { "src": { "type": "string" }, "dst": { "type": "string" } }, "required": ["src", "dst"]
+        })),
+        tool("symlink", "Create a symbolic link", json!({
+            "type": "object", "properties": { "link_path": { "type": "string" }, "target": { "type": "string" } }, "required": ["link_path", "target"]
+        })),
+        tool("apply_batch", "Atomically apply multiple file/dir operations (INV-030)", json!({
+            "type": "object", "properties": { "ops": { "type": "array" } }, "required": ["ops"]
+        })),
+        tool("watch_commits", "Query ordered branch change feed (EVT-001)", json!({
+            "type": "object", "properties": { "from_seq": { "type": "integer" }, "limit": { "type": "integer" } }
+        })),
+        tool("create_snapshot", "Create a branch snapshot", json!({
+            "type": "object", "properties": { "name": { "type": "string" }, "durable": { "type": "boolean" } }, "required": ["name"]
+        })),
+        tool("create_ephemeral_checkpoint", "Create an ephemeral turn checkpoint (VER-013)", json!({
+            "type": "object", "properties": {}
+        })),
+        tool("rollback_ephemeral_checkpoint", "Rollback to an ephemeral turn checkpoint", json!({
+            "type": "object", "properties": { "checkpoint_id": { "type": "integer" } }, "required": ["checkpoint_id"]
+        })),
+        tool("create_branch", "Create a CoW branch from a commit", json!({
+            "type": "object", "properties": { "name": { "type": "string" }, "base_commit": { "type": "integer" } }, "required": ["name", "base_commit"]
+        })),
+        tool("rollback", "Atomically rollback branch to commit (INV-029 ESTALE)", json!({
+            "type": "object", "properties": { "target_commit": { "type": "integer" } }, "required": ["target_commit"]
+        })),
+        tool("commit_branch", "Publish a commit on the workspace branch", json!({
+            "type": "object", "properties": { "message": { "type": "string" } }
+        })),
+    ]
+}
+
+fn tool(name: &str, description: &str, input_schema: Value) -> McpToolDef {
+    McpToolDef {
+        name: name.to_string(),
+        description: description.to_string(),
+        input_schema,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum McpBatchOpInput {
+    WriteFile { path: String, content: String },
+    PatchRange { path: String, offset: u64, content: String },
+    CreateDir { path: String, mode: Option<u32> },
+    Rename { src: String, dst: String },
+    Unlink { path: String },
+    Truncate { path: String, new_size: u64 },
+}
+
+impl From<McpBatchOpInput> for BatchOp {
+    fn from(v: McpBatchOpInput) -> Self {
+        match v {
+            McpBatchOpInput::WriteFile { path, content } => BatchOp::WriteFile {
+                path,
+                data: content.into_bytes(),
+            },
+            McpBatchOpInput::PatchRange {
+                path,
+                offset,
+                content,
+            } => BatchOp::PatchRange {
+                path,
+                offset,
+                data: content.into_bytes(),
+            },
+            McpBatchOpInput::CreateDir { path, mode } => BatchOp::CreateDir {
+                path,
+                mode: mode.unwrap_or(0o755),
+            },
+            McpBatchOpInput::Rename { src, dst } => BatchOp::Rename { src, dst },
+            McpBatchOpInput::Unlink { path } => BatchOp::Unlink { path },
+            McpBatchOpInput::Truncate { path, new_size } => BatchOp::Truncate { path, new_size },
+        }
+    }
+}
+
+pub async fn call_tool(
+    state: &Arc<DaemonState>,
+    principal: &TokenPrincipal,
+    name: &str,
+    args: Value,
+) -> McpToolResult {
+    let dispatcher = Arc::clone(&state.dispatcher);
+    let state_cloned = Arc::clone(state);
+    let principal = principal.clone();
+    let name = name.to_string();
+
+    let res: FsResult<Value> = dispatcher
+        .run(move || execute_tool_sync(&state_cloned, &principal, &name, args))
+        .await;
+
+    match res {
+        Ok(val) => McpToolResult::text(val),
+        Err(e) => McpToolResult::error_text(format_fs_error(&e)),
+    }
+}
+
+fn format_fs_error(e: &FsError) -> String {
+    match e {
+        FsError::StaleEpoch => "ESTALE: branch epoch changed after rollback".to_string(),
+        FsError::NamespaceEscape(m) => format!("EACCES_ESCAPE: {}", m),
+        FsError::PermissionDenied(m) => format!("EACCES: {}", m),
+        FsError::QuotaExceeded(m) => format!("EDQUOT: {}", m),
+        FsError::NotFound => "ENOENT: not found".to_string(),
+        FsError::AlreadyExists => "EEXIST: already exists".to_string(),
+        FsError::NotEmpty => "ENOTEMPTY: directory not empty".to_string(),
+        FsError::NotADirectory => "ENOTDIR: not a directory".to_string(),
+        FsError::IsADirectory => "EISDIR: is a directory".to_string(),
+        FsError::NotSupported => "ENOTSUP: operation not supported".to_string(),
+        FsError::CapabilityUnsupported(m) => format!("ENOTSUP: {}", m),
+        _ => e.to_string(),
+    }
+}
+
+fn execute_tool_sync(
+    state: &Arc<DaemonState>,
+    principal: &TokenPrincipal,
+    name: &str,
+    args: Value,
+) -> FsResult<Value> {
+    // Re-check live token/session revocation on every tool call (INV-011, INV-021).
+    let entry = state.workspaces.get(principal.workspace_id)?;
+    let ws = effective_workspace(&entry.workspace, principal);
+    let sess = principal.to_session();
+    state
+        .core
+        .caps()
+        .check(ws.id, sess.id, &ws.capabilities, RequiredCap::Read)
+        .or_else(|e| {
+            if matches!(e, FsError::PermissionDenied(_)) {
+                Err(e)
+            } else {
+                Ok(())
+            }
+        })?;
+    let now = now_unix_ns();
+    let p = &entry.provider;
+
+    let get_str = |k: &str| -> FsResult<String> {
+        args.get(k)
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| FsError::InvalidArgument(format!("missing string field '{}'", k)))
+    };
+
+    match name {
+        "read_file" => {
+            let path = get_str("path")?;
+            let bytes = p.read_file(&ws, &sess, &path)?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            Ok(json!({ "path": path, "size": bytes.len(), "content": text }))
+        }
+        "write_file" => {
+            let path = get_str("path")?;
+            let content = get_str("content")?;
+            p.write_file(&ws, &sess, &path, content.as_bytes(), now)?;
+            Ok(json!({ "path": path, "bytes_written": content.len() }))
+        }
+        "stat" => {
+            let path = get_str("path")?;
+            let st = p.stat(&ws, &sess, &path)?;
+            serde_json::to_value(st).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "list_dir" => {
+            let path = get_str("path")?;
+            let page = p.readdir(&ws, &sess, &path, None, 0)?;
+            serde_json::to_value(page).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "mkdir" => {
+            let path = get_str("path")?;
+            let mode = args.get("mode").and_then(|v| v.as_u64()).unwrap_or(0o755) as u32;
+            let ino = p.mkdir(&ws, &sess, &path, mode, now)?;
+            Ok(json!({ "inode_id": ino.0 }))
+        }
+        "unlink" => {
+            let path = get_str("path")?;
+            p.unlink(&ws, &sess, &path)?;
+            Ok(json!({ "unlinked": path }))
+        }
+        "rmdir" => {
+            let path = get_str("path")?;
+            p.rmdir(&ws, &sess, &path)?;
+            Ok(json!({ "removed": path }))
+        }
+        "rename" => {
+            let src = get_str("src")?;
+            let dst = get_str("dst")?;
+            p.rename(&ws, &sess, &src, &dst)?;
+            Ok(json!({ "src": src, "dst": dst }))
+        }
+        "symlink" => {
+            let link_path = get_str("link_path")?;
+            let target = get_str("target")?;
+            let ino = p.symlink(&ws, &sess, &link_path, &target, now)?;
+            Ok(json!({ "inode_id": ino.0 }))
+        }
+        "apply_batch" => {
+            let raw_ops = args
+                .get("ops")
+                .cloned()
+                .ok_or_else(|| FsError::InvalidArgument("missing 'ops' array".into()))?;
+            let parsed: Vec<McpBatchOpInput> = serde_json::from_value(raw_ops)
+                .map_err(|e| FsError::InvalidArgument(format!("invalid batch ops: {}", e)))?;
+            let batch_ops: Vec<BatchOp> = parsed.into_iter().map(Into::into).collect();
+            let count = batch_ops.len();
+            p.apply_batch(&ws, &sess, batch_ops, now)?;
+            Ok(json!({ "applied": count }))
+        }
+        "watch_commits" => {
+            let from_seq = args.get("from_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(64) as usize;
+            let entries = state.core.ver().watch_commits(ws.branch_id, from_seq, limit)?;
+            serde_json::to_value(entries).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "create_snapshot" => {
+            state
+                .core
+                .caps()
+                .check(ws.id, sess.id, &ws.capabilities, RequiredCap::VersionAdmin)?;
+            let snap_name = get_str("name")?;
+            let durable = args.get("durable").and_then(|v| v.as_bool()).unwrap_or(true);
+            let snap = state.core.ver().create_snapshot(
+                VolumeId(ws.volume_id.0),
+                ws.branch_id,
+                snap_name,
+                durable,
+                now,
+            )?;
+            serde_json::to_value(snap).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "create_ephemeral_checkpoint" => {
+            state
+                .core
+                .caps()
+                .check(ws.id, sess.id, &ws.capabilities, RequiredCap::VersionAdmin)?;
+            let ckpt = state
+                .core
+                .ver()
+                .create_ephemeral_checkpoint(ws.branch_id, now)?;
+            Ok(json!({ "checkpoint_id": ckpt.0 }))
+        }
+        "rollback_ephemeral_checkpoint" => {
+            state
+                .core
+                .caps()
+                .check(ws.id, sess.id, &ws.capabilities, RequiredCap::VersionAdmin)?;
+            let cid = args
+                .get("checkpoint_id")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing checkpoint_id".into()))?;
+            state
+                .core
+                .ver()
+                .rollback_ephemeral_checkpoint(CheckpointId(cid))?;
+            Ok(json!({ "rolled_back_checkpoint": cid }))
+        }
+        "create_branch" => {
+            state
+                .core
+                .caps()
+                .check(ws.id, sess.id, &ws.capabilities, RequiredCap::VersionAdmin)?;
+            let br_name = get_str("name")?;
+            let base_commit = args
+                .get("base_commit")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing base_commit".into()))?;
+            let br = state.core.ver().create_branch(
+                ws.volume_id,
+                br_name,
+                CommitId(base_commit),
+                now,
+            )?;
+            serde_json::to_value(br).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "rollback" => {
+            state
+                .core
+                .caps()
+                .check(ws.id, sess.id, &ws.capabilities, RequiredCap::VersionAdmin)?;
+            let target = args
+                .get("target_commit")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing target_commit".into()))?;
+            let br: BranchId = ws.branch_id;
+            let meta = state.core.ver().rollback(br, CommitId(target), now)?;
+            serde_json::to_value(meta).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "commit_branch" => {
+            state
+                .core
+                .caps()
+                .check(ws.id, sess.id, &ws.capabilities, RequiredCap::VersionAdmin)?;
+            let msg = args
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let node = state.core.ver().publish_commit(
+                ws.branch_id,
+                msg,
+                ChangeSummary::default(),
+                now,
+            )?;
+            serde_json::to_value(node).map_err(|e| FsError::Io(e.to_string()))
+        }
+        other => Err(FsError::InvalidArgument(format!("unknown MCP tool '{}'", other))),
+    }
+}
