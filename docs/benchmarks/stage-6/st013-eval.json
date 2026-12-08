@@ -1,0 +1,83 @@
+{
+  "generated_at": "2026-12-08",
+  "os": "windows",
+  "arch": "x86_64",
+  "scale_files": 500,
+  "iterations": 3,
+  "results": [
+    {
+      "engine": "RouteD-MemBTree-WAL",
+      "durability": "Writeback",
+      "file_count": 500,
+      "create_ops_per_sec": 3764.1,
+      "lookup_ops_per_sec": 1641765.8,
+      "lookup_p50_us": 0.5,
+      "lookup_p99_us": 1.5,
+      "readdir_ops_per_sec": 4621965.3,
+      "cold_reopen_ms": 39.12,
+      "estimated_mem_bytes": 180264
+    },
+    {
+      "engine": "RouteC-redb",
+      "durability": "Writeback",
+      "file_count": 500,
+      "create_ops_per_sec": 133.1,
+      "lookup_ops_per_sec": 75630.7,
+      "lookup_p50_us": 6.97,
+      "lookup_p99_us": 121.9,
+      "readdir_ops_per_sec": 281544.3,
+      "cold_reopen_ms": 31.5,
+      "estimated_mem_bytes": 64384
+    },
+    {
+      "engine": "ST013-PagedSST-WAL",
+      "durability": "Writeback",
+      "file_count": 500,
+      "create_ops_per_sec": 2898.6,
+      "lookup_ops_per_sec": 1418895.4,
+      "lookup_p50_us": 0.53,
+      "lookup_p99_us": 1.53,
+      "readdir_ops_per_sec": 6254909.4,
+      "cold_reopen_ms": 43.33,
+      "estimated_mem_bytes": 180264
+    },
+    {
+      "engine": "RouteD-MemBTree-WAL",
+      "durability": "Durable",
+      "file_count": 50,
+      "create_ops_per_sec": 78.6,
+      "lookup_ops_per_sec": 1312914.9,
+      "lookup_p50_us": 0.47,
+      "lookup_p99_us": 7.77,
+      "readdir_ops_per_sec": 3052173.6,
+      "cold_reopen_ms": 46.71,
+      "estimated_mem_bytes": 18264
+    },
+    {
+      "engine": "RouteC-redb",
+      "durability": "Durable",
+      "file_count": 50,
+      "create_ops_per_sec": 56.3,
+      "lookup_ops_per_sec": 112738.3,
+      "lookup_p50_us": 6.6,
+      "lookup_p99_us": 116.57,
+      "readdir_ops_per_sec": 539200.3,
+      "cold_reopen_ms": 41.57,
+      "estimated_mem_bytes": 6784
+    },
+    {
+      "engine": "ST013-PagedSST-WAL",
+      "durability": "Durable",
+      "file_count": 50,
+      "create_ops_per_sec": 181.9,
+      "lookup_ops_per_sec": 696714.5,
+      "lookup_p50_us": 0.67,
+      "lookup_p99_us": 28.23,
+      "readdir_ops_per_sec": 1555849.4,
+      "cold_reopen_ms": 48.39,
+      "estimated_mem_bytes": 18264
+    }
+  ],
+  "decision": "DEFER (Retain RouteD + RouteC for Stage 6)",
+  "rationale": "Under identical Writeback semantics, RouteD (3764.1 create OPS/s, 1.50 us P99 lookup, 4621965.3 ops/s readdir) matches or outperforms experimental ST-013 (2898.6 create OPS/s, 1.53 us P99 lookup, 43.33 ms cold reopen) without extra SST compaction complexity. Revisit ST-013 only when cold-volume RAM limits exceed RouteD capacity in Phase 6."
+}

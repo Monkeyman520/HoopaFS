@@ -10,6 +10,7 @@ members = [
     "proto-io",
     "proto-image",
     "proto-remote-sim",
+    "proto-meta-eval",
 ]
 
 [workspace.package]

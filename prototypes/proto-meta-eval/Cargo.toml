@@ -1,0 +1,16 @@
+[package]
+name = "proto-meta-eval"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fs-core = { path = "../../crates/fs-core" }
+fs-storage = { path = "../../crates/fs-storage" }
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+bytes.workspace = true
+crc32fast.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+tempfile.workspace = true
