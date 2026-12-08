@@ -1,12 +1,18 @@
 //! HoopaFS Stage 5B diff, three-way merge, and cross-device sync (`fs-sync`).
 
+pub mod bidirectional;
 pub mod checkpoint;
 pub mod delta;
 pub mod diff;
 pub mod engine;
 pub mod merge;
 pub mod transport;
+pub mod scheduler;
 
+pub use bidirectional::{
+    BidirectionalSyncEngine, BidirectionalSyncOptions, BidirectionalSyncOutcome, DivergenceState,
+    LeaseGuardValidator,
+};
 pub use checkpoint::{
     FileSyncCheckpointStore, InMemorySyncCheckpointStore, SyncCheckpoint, SyncCheckpointStore,
     SyncPhase,
@@ -26,6 +32,7 @@ pub use merge::{
     MergeDriverRegistry, MergeEngine, OursMergeDriver, TheirsMergeDriver,
     ThreeWayTextMergeDriver, find_lca,
 };
+pub use scheduler::{AutoSyncScheduler, AutoSyncStats};
 pub use transport::{
     ApplyFastCdcDeltaRequest, ApplyRsyncDeltaRequest, ExistingBlobEntry,
     FaultInjectingSyncTransport, LocalPoolSyncTransport, PublishSyncRequest, StageBlobRequest,
