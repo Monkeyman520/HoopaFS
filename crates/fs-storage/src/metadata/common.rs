@@ -1,9 +1,10 @@
 use fs_core::{
     BlobId, BlobState, BranchEpoch, BranchId, BranchMeta, ChangeFeedEntry, ChangeSummary,
-    CommitId, CommitNode, CommitOutcome, Dentry, DurabilityMode, FsError, FsResult, Generation,
-    InodeId, InodeMeta, LogicalLineageId, MetaOp, MetadataMemoryStats, MutationPlan, NodeKind,
-    ObjectRecord, OperationId, PoolId, ROOT_INODE_ID, ReadCheck, ReaddirCookie, ReaddirPage,
-    RetentionRoots, SnapshotId, SnapshotMeta, SyncAnchor, VolumeId,
+    CommitId, CommitNode, CommitOutcome, CommitTreeExport, Dentry, DurabilityMode,
+    ExportedDentryRecord, FsError, FsResult, Generation, InodeId, InodeMeta, LogicalLineageId,
+    MergeSessionId, MetaOp, MetadataMemoryStats, MutationPlan, NodeKind, ObjectRecord, OperationId,
+    PoolId, ROOT_INODE_ID, ReadCheck, ReaddirCookie, ReaddirPage, RetentionRoots, SnapshotId,
+    SnapshotMeta, StagedMergeSession, StagedMergeStatus, SyncAnchor, VolumeId,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -321,6 +322,7 @@ pub struct MetadataCoreState {
     pub op_cache: HashMap<OperationId, ([u8; 32], CommitOutcome)>,
     pub op_order: VecDeque<OperationId>,
     pub ephemeral_views: HashMap<u64, EphemeralView>,
+    pub merge_sessions: HashMap<MergeSessionId, StagedMergeSession>,
     pub next_id: u64,
     pub durable_rev: u64,
     pub feed_seq: u64,
@@ -341,6 +343,7 @@ impl MetadataCoreState {
             op_cache: HashMap::new(),
             op_order: VecDeque::new(),
             ephemeral_views: HashMap::new(),
+            merge_sessions: HashMap::new(),
             next_id: 100,
             durable_rev: 0,
             feed_seq: 0,
@@ -929,6 +932,21 @@ impl MetadataCoreState {
         for view in self.ephemeral_views.values() {
             collect_tree(&view.inodes, &mut roots);
         }
+        for sess in self.merge_sessions.values() {
+            if matches!(
+                sess.status,
+                StagedMergeStatus::InProgress | StagedMergeStatus::ReadyToCommit
+            ) {
+                for bid in &sess.staged_blobs {
+                    roots.live_blobs.insert(*bid);
+                }
+                for c in &sess.conflicts {
+                    if let Some(bid) = c.resolved_blob {
+                        roots.live_blobs.insert(bid);
+                    }
+                }
+            }
+        }
 
         roots
     }
@@ -1047,6 +1065,165 @@ impl MetadataCoreState {
             .collect();
         out.sort_by_key(|a| a.anchor_id);
         out
+    }
+
+    pub fn publish_merge_commit(
+        &mut self,
+        volume: VolumeId,
+        branch: BranchId,
+        parents: Vec<CommitId>,
+        message: Option<String>,
+        summary: ChangeSummary,
+        now_ns: u64,
+    ) -> FsResult<CommitNode> {
+        let b_vol = self
+            .branches
+            .get(&branch)
+            .ok_or(FsError::NotFound)?
+            .meta
+            .volume_id;
+        if b_vol != volume {
+            return Err(FsError::InvalidArgument(
+                "branch belongs to different volume".into(),
+            ));
+        }
+        if parents.is_empty() {
+            return Err(FsError::InvalidArgument(
+                "merge commit requires at least one parent".into(),
+            ));
+        }
+        for &parent in &parents {
+            let p_node = self.commits.get(&parent).ok_or(FsError::NotFound)?;
+            if p_node.node.volume_id != volume {
+                return Err(FsError::InvalidArgument(
+                    "parent commit belongs to different volume".into(),
+                ));
+            }
+        }
+        self.publish_commit_with_lineage(branch, Some(parents), None, message, summary, now_ns)
+    }
+
+    pub fn put_merge_session(&mut self, session: StagedMergeSession) {
+        self.merge_sessions.insert(session.session_id, session);
+    }
+
+    pub fn get_merge_session(&self, session_id: MergeSessionId) -> Option<StagedMergeSession> {
+        self.merge_sessions.get(&session_id).cloned()
+    }
+
+    pub fn list_merge_sessions(&self, branch: Option<BranchId>) -> Vec<StagedMergeSession> {
+        let mut out: Vec<StagedMergeSession> = self
+            .merge_sessions
+            .values()
+            .filter(|s| branch.map_or(true, |b| s.target_branch == b))
+            .cloned()
+            .collect();
+        out.sort_by_key(|s| s.session_id.0);
+        out
+    }
+
+    pub fn delete_merge_session(&mut self, session_id: MergeSessionId) -> bool {
+        self.merge_sessions.remove(&session_id).is_some()
+    }
+
+    pub fn export_commit_tree(&self, commit: CommitId) -> FsResult<CommitTreeExport> {
+        let snap = self.commits.get(&commit).ok_or(FsError::NotFound)?;
+        let mut inodes = Vec::new();
+        snap.inodes.iter_all(|_, v| inodes.push(v.clone()));
+        let mut dentries = Vec::new();
+        snap.dentries.iter_all(|(parent, name), target| {
+            dentries.push(ExportedDentryRecord {
+                parent: InodeId(*parent),
+                name: name.clone(),
+                target: InodeId(*target),
+            });
+        });
+        Ok(CommitTreeExport {
+            node: snap.node.clone(),
+            inodes,
+            dentries,
+        })
+    }
+
+    pub fn import_commit_snapshot(&mut self, export: CommitTreeExport) -> FsResult<()> {
+        self.next_id = self.next_id.max(export.node.id.0.saturating_add(1));
+        if self.commits.contains_key(&export.node.id) {
+            return Ok(());
+        }
+        let mut inodes = PersistentBTree::new();
+        for meta in export.inodes {
+            inodes = inodes.insert(meta.id.0, meta);
+        }
+        let mut dentries = PersistentBTree::new();
+        for d in export.dentries {
+            dentries = dentries.insert((d.parent.0, d.name), d.target.0);
+        }
+        self.commits.insert(
+            export.node.id,
+            CommitTreeSnapshot {
+                node: export.node,
+                inodes,
+                dentries,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn advance_branch_head_checked(
+        &mut self,
+        branch: BranchId,
+        expected_head: CommitId,
+        expected_epoch: BranchEpoch,
+        new_head: CommitId,
+        summary: ChangeSummary,
+        now_ns: u64,
+    ) -> FsResult<BranchMeta> {
+        let target = self
+            .commits
+            .get(&new_head)
+            .ok_or(FsError::NotFound)?
+            .clone();
+        let b = self.branches.get_mut(&branch).ok_or(FsError::NotFound)?;
+        if target.node.volume_id != b.meta.volume_id {
+            return Err(FsError::InvalidArgument(
+                "new_head commit belongs to different volume".into(),
+            ));
+        }
+        if b.meta.epoch != expected_epoch {
+            return Err(FsError::StaleEpoch);
+        }
+        if b.meta.head_commit != expected_head {
+            return Err(FsError::SyncDiverged(format!(
+                "branch {:?} head {:?} != expected {:?}",
+                branch, b.meta.head_commit, expected_head
+            )));
+        }
+
+        b.inodes = target.inodes;
+        b.dentries = target.dentries;
+        b.meta.head_commit = new_head;
+        b.meta.active_rev += 1;
+        let epoch = b.meta.epoch;
+        let updated_meta = b.meta.clone();
+
+        self.feed_seq += 1;
+        let seq = self.feed_seq;
+        let feed = self.feeds.entry(branch).or_default();
+        if feed.entries.len() >= CHANGE_FEED_CAPACITY {
+            if let Some(ev) = feed.entries.pop_front() {
+                feed.oldest_retained_seq = ev.seq;
+            }
+        }
+        feed.entries.push_back(ChangeFeedEntry {
+            seq,
+            branch_id: branch,
+            epoch,
+            commit_id: new_head,
+            summary,
+            created_ns: now_ns,
+        });
+
+        Ok(updated_meta)
     }
 }
 

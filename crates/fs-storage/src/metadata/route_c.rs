@@ -1,10 +1,11 @@
 use fs_core::{
     BackendCapabilities, BlobId, BlobState, BranchEpoch, BranchId, BranchMeta, ChangeFeedEntry,
-    ChangeSummary, CommitId, CommitNode, CommitOutcome, CURRENT_FORMAT_VERSION, Dentry,
-    DurabilityMode, FormatHeader, FsError, FsResult, Generation, InodeId, InodeMeta,
-    LocationGeneration, LogicalLineageId, MAGIC_REDB, MetaOp, MetadataMemoryStats, MetadataStore,
-    MutationPlan, NodeKind, ObjectRecord, OperationId, PhysicalLocation, PoolId, ROOT_INODE_ID,
-    ReadCheck, ReaddirCookie, ReaddirPage, RetentionRoots, SnapshotId, SnapshotMeta, SyncAnchor,
+    ChangeSummary, CommitId, CommitNode, CommitOutcome, CommitTreeExport, CURRENT_FORMAT_VERSION,
+    Dentry, DurabilityMode, ExportedDentryRecord, FormatHeader, FsError, FsResult, Generation,
+    InodeId, InodeMeta, LocationGeneration, LogicalLineageId, MAGIC_REDB, MergeSessionId, MetaOp,
+    MetadataMemoryStats, MetadataStore, MutationPlan, NodeKind, ObjectRecord, OperationId,
+    PhysicalLocation, PoolId, ROOT_INODE_ID, ReadCheck, ReaddirCookie, ReaddirPage,
+    RetentionRoots, SnapshotId, SnapshotMeta, StagedMergeSession, StagedMergeStatus, SyncAnchor,
     VolumeId,
 };
 use parking_lot::Mutex;
@@ -64,6 +65,8 @@ struct RcGlobalState {
     sync_anchors: Vec<SyncAnchor>,
     feeds: Vec<(BranchId, BranchFeedState)>,
     op_cache: Vec<(OperationId, ([u8; 32], CommitOutcome))>,
+    #[serde(default)]
+    merge_sessions: Vec<StagedMergeSession>,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +128,7 @@ impl RouteCMetadataStore {
                     sync_anchors: Vec::new(),
                     feeds: Vec::new(),
                     op_cache: Vec::new(),
+                    merge_sessions: Vec::new(),
                 };
                 let gbytes = serde_json::to_vec(&global).map_err(|e| FsError::Io(e.to_string()))?;
                 gtab.insert("global", gbytes.as_slice())
@@ -295,17 +299,19 @@ impl RouteCMetadataStore {
             return serde_json::from_slice(raw.value()).map_err(|e| FsError::Io(e.to_string()));
         }
         let rec = Self::load_commit_r(rx, commit_id)?;
-        let head_inodes = rx
-            .open_table(HEAD_INODES)
-            .map_err(|e| FsError::Io(e.to_string()))?;
-        if let Some(raw) = head_inodes
-            .get((rec.origin_branch.0, inode.0))
-            .map_err(|e| FsError::Io(e.to_string()))?
-        {
-            let cell: HeadCell<InodeMeta> =
-                serde_json::from_slice(raw.value()).map_err(|e| FsError::Io(e.to_string()))?;
-            if cell.write_rev <= rec.rev {
-                return Ok(cell.val);
+        if rec.rev > 0 {
+            let head_inodes = rx
+                .open_table(HEAD_INODES)
+                .map_err(|e| FsError::Io(e.to_string()))?;
+            if let Some(raw) = head_inodes
+                .get((rec.origin_branch.0, inode.0))
+                .map_err(|e| FsError::Io(e.to_string()))?
+            {
+                let cell: HeadCell<InodeMeta> =
+                    serde_json::from_slice(raw.value()).map_err(|e| FsError::Io(e.to_string()))?;
+                if cell.write_rev <= rec.rev {
+                    return Ok(cell.val);
+                }
             }
         }
         match rec.base_commit {
@@ -330,20 +336,22 @@ impl RouteCMetadataStore {
         }
         drop(snap_inodes);
         let rec = Self::load_commit_w(tx, commit_id)?;
-        let head_inodes = tx
-            .open_table(HEAD_INODES)
-            .map_err(|e| FsError::Io(e.to_string()))?;
-        if let Some(raw) = head_inodes
-            .get((rec.origin_branch.0, inode.0))
-            .map_err(|e| FsError::Io(e.to_string()))?
-        {
-            let cell: HeadCell<InodeMeta> =
-                serde_json::from_slice(raw.value()).map_err(|e| FsError::Io(e.to_string()))?;
-            if cell.write_rev <= rec.rev {
-                return Ok(cell.val);
+        if rec.rev > 0 {
+            let head_inodes = tx
+                .open_table(HEAD_INODES)
+                .map_err(|e| FsError::Io(e.to_string()))?;
+            if let Some(raw) = head_inodes
+                .get((rec.origin_branch.0, inode.0))
+                .map_err(|e| FsError::Io(e.to_string()))?
+            {
+                let cell: HeadCell<InodeMeta> =
+                    serde_json::from_slice(raw.value()).map_err(|e| FsError::Io(e.to_string()))?;
+                if cell.write_rev <= rec.rev {
+                    return Ok(cell.val);
+                }
             }
+            drop(head_inodes);
         }
-        drop(head_inodes);
         match rec.base_commit {
             Some(base) => Self::get_commit_inode_w(tx, base, inode),
             None => Ok(None),
@@ -366,17 +374,19 @@ impl RouteCMetadataStore {
             return serde_json::from_slice(raw.value()).map_err(|e| FsError::Io(e.to_string()));
         }
         let rec = Self::load_commit_r(rx, commit_id)?;
-        let head_d = rx
-            .open_table(HEAD_DENTRIES)
-            .map_err(|e| FsError::Io(e.to_string()))?;
-        if let Some(raw) = head_d
-            .get((rec.origin_branch.0, parent.0, name))
-            .map_err(|e| FsError::Io(e.to_string()))?
-        {
-            let cell: HeadCell<InodeId> =
-                serde_json::from_slice(raw.value()).map_err(|e| FsError::Io(e.to_string()))?;
-            if cell.write_rev <= rec.rev {
-                return Ok(cell.val);
+        if rec.rev > 0 {
+            let head_d = rx
+                .open_table(HEAD_DENTRIES)
+                .map_err(|e| FsError::Io(e.to_string()))?;
+            if let Some(raw) = head_d
+                .get((rec.origin_branch.0, parent.0, name))
+                .map_err(|e| FsError::Io(e.to_string()))?
+            {
+                let cell: HeadCell<InodeId> =
+                    serde_json::from_slice(raw.value()).map_err(|e| FsError::Io(e.to_string()))?;
+                if cell.write_rev <= rec.rev {
+                    return Ok(cell.val);
+                }
             }
         }
         match rec.base_commit {
@@ -402,20 +412,22 @@ impl RouteCMetadataStore {
         }
         drop(snap_d);
         let rec = Self::load_commit_w(tx, commit_id)?;
-        let head_d = tx
-            .open_table(HEAD_DENTRIES)
-            .map_err(|e| FsError::Io(e.to_string()))?;
-        if let Some(raw) = head_d
-            .get((rec.origin_branch.0, parent.0, name))
-            .map_err(|e| FsError::Io(e.to_string()))?
-        {
-            let cell: HeadCell<InodeId> =
-                serde_json::from_slice(raw.value()).map_err(|e| FsError::Io(e.to_string()))?;
-            if cell.write_rev <= rec.rev {
-                return Ok(cell.val);
+        if rec.rev > 0 {
+            let head_d = tx
+                .open_table(HEAD_DENTRIES)
+                .map_err(|e| FsError::Io(e.to_string()))?;
+            if let Some(raw) = head_d
+                .get((rec.origin_branch.0, parent.0, name))
+                .map_err(|e| FsError::Io(e.to_string()))?
+            {
+                let cell: HeadCell<InodeId> =
+                    serde_json::from_slice(raw.value()).map_err(|e| FsError::Io(e.to_string()))?;
+                if cell.write_rev <= rec.rev {
+                    return Ok(cell.val);
+                }
             }
+            drop(head_d);
         }
-        drop(head_d);
         match rec.base_commit {
             Some(base) => Self::lookup_commit_dentry_w(tx, base, parent, name),
             None => Ok(None),
@@ -524,19 +536,21 @@ impl RouteCMetadataStore {
         if let Some(base) = rec.base_commit {
             Self::collect_commit_dir_r(rx, base, parent, out)?;
         }
-        let head_d = rx
-            .open_table(HEAD_DENTRIES)
-            .map_err(|e| FsError::Io(e.to_string()))?;
-        for item in head_d
-            .range((rec.origin_branch.0, parent.0, "")..=(rec.origin_branch.0, parent.0, "\u{10ffff}"))
-            .map_err(|e| FsError::Io(e.to_string()))?
-        {
-            let (k, v) = item.map_err(|e| FsError::Io(e.to_string()))?;
-            let (_, _, name) = k.value();
-            let cell: HeadCell<InodeId> =
-                serde_json::from_slice(v.value()).map_err(|e| FsError::Io(e.to_string()))?;
-            if cell.write_rev <= rec.rev {
-                out.insert(name.to_string(), cell.val);
+        if rec.rev > 0 {
+            let head_d = rx
+                .open_table(HEAD_DENTRIES)
+                .map_err(|e| FsError::Io(e.to_string()))?;
+            for item in head_d
+                .range((rec.origin_branch.0, parent.0, "")..=(rec.origin_branch.0, parent.0, "\u{10ffff}"))
+                .map_err(|e| FsError::Io(e.to_string()))?
+            {
+                let (k, v) = item.map_err(|e| FsError::Io(e.to_string()))?;
+                let (_, _, name) = k.value();
+                let cell: HeadCell<InodeId> =
+                    serde_json::from_slice(v.value()).map_err(|e| FsError::Io(e.to_string()))?;
+                if cell.write_rev <= rec.rev {
+                    out.insert(name.to_string(), cell.val);
+                }
             }
         }
         let snap_d = rx
@@ -565,7 +579,7 @@ impl RouteCMetadataStore {
         if let Some(base) = rec.base_commit {
             Self::collect_commit_all_w(tx, base, inodes, dentries)?;
         }
-        {
+        if rec.rev > 0 {
             let head_inodes = tx
                 .open_table(HEAD_INODES)
                 .map_err(|e| FsError::Io(e.to_string()))?;
@@ -597,7 +611,7 @@ impl RouteCMetadataStore {
                 inodes.insert(ino, val);
             }
         }
-        {
+        if rec.rev > 0 {
             let head_d = tx
                 .open_table(HEAD_DENTRIES)
                 .map_err(|e| FsError::Io(e.to_string()))?;
@@ -616,6 +630,83 @@ impl RouteCMetadataStore {
         }
         {
             let snap_d = tx
+                .open_table(SNAP_DENTRIES)
+                .map_err(|e| FsError::Io(e.to_string()))?;
+            for item in snap_d
+                .range((commit_id.0, 0, "")..=(commit_id.0, u64::MAX, "\u{10ffff}"))
+                .map_err(|e| FsError::Io(e.to_string()))?
+            {
+                let (k, v) = item.map_err(|e| FsError::Io(e.to_string()))?;
+                let (_, parent, name) = k.value();
+                let val: Option<InodeId> =
+                    serde_json::from_slice(v.value()).map_err(|e| FsError::Io(e.to_string()))?;
+                dentries.insert((parent, name.to_string()), val);
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_commit_all_r(
+        rx: &redb::ReadTransaction,
+        commit_id: CommitId,
+        inodes: &mut BTreeMap<u64, Option<InodeMeta>>,
+        dentries: &mut BTreeMap<(u64, String), Option<InodeId>>,
+    ) -> FsResult<()> {
+        let rec = Self::load_commit_r(rx, commit_id)?;
+        if let Some(base) = rec.base_commit {
+            Self::collect_commit_all_r(rx, base, inodes, dentries)?;
+        }
+        if rec.rev > 0 {
+            let head_inodes = rx
+                .open_table(HEAD_INODES)
+                .map_err(|e| FsError::Io(e.to_string()))?;
+            for item in head_inodes
+                .range((rec.origin_branch.0, 0)..=(rec.origin_branch.0, u64::MAX))
+                .map_err(|e| FsError::Io(e.to_string()))?
+            {
+                let (k, v) = item.map_err(|e| FsError::Io(e.to_string()))?;
+                let (_, ino) = k.value();
+                let cell: HeadCell<InodeMeta> =
+                    serde_json::from_slice(v.value()).map_err(|e| FsError::Io(e.to_string()))?;
+                if cell.write_rev <= rec.rev {
+                    inodes.insert(ino, cell.val);
+                }
+            }
+        }
+        {
+            let snap_inodes = rx
+                .open_table(SNAP_INODES)
+                .map_err(|e| FsError::Io(e.to_string()))?;
+            for item in snap_inodes
+                .range((commit_id.0, 0)..=(commit_id.0, u64::MAX))
+                .map_err(|e| FsError::Io(e.to_string()))?
+            {
+                let (k, v) = item.map_err(|e| FsError::Io(e.to_string()))?;
+                let (_, ino) = k.value();
+                let val: Option<InodeMeta> =
+                    serde_json::from_slice(v.value()).map_err(|e| FsError::Io(e.to_string()))?;
+                inodes.insert(ino, val);
+            }
+        }
+        if rec.rev > 0 {
+            let head_d = rx
+                .open_table(HEAD_DENTRIES)
+                .map_err(|e| FsError::Io(e.to_string()))?;
+            for item in head_d
+                .range((rec.origin_branch.0, 0, "")..=(rec.origin_branch.0, u64::MAX, "\u{10ffff}"))
+                .map_err(|e| FsError::Io(e.to_string()))?
+            {
+                let (k, v) = item.map_err(|e| FsError::Io(e.to_string()))?;
+                let (_, parent, name) = k.value();
+                let cell: HeadCell<InodeId> =
+                    serde_json::from_slice(v.value()).map_err(|e| FsError::Io(e.to_string()))?;
+                if cell.write_rev <= rec.rev {
+                    dentries.insert((parent, name.to_string()), cell.val);
+                }
+            }
+        }
+        {
+            let snap_d = rx
                 .open_table(SNAP_DENTRIES)
                 .map_err(|e| FsError::Io(e.to_string()))?;
             for item in snap_d
@@ -950,6 +1041,8 @@ impl MetadataStore for RouteCMetadataStore {
             supports_compaction: false,
             supports_ephemeral_checkpoints: true,
             supports_snapshots: true,
+            supports_full_encryption: false,
+            supports_keychain: false,
         }
     }
 
@@ -1977,6 +2070,21 @@ impl MetadataStore for RouteCMetadataStore {
                 }
             }
         }
+        for sess in &global.merge_sessions {
+            if matches!(
+                sess.status,
+                StagedMergeStatus::InProgress | StagedMergeStatus::ReadyToCommit
+            ) {
+                for bid in &sess.staged_blobs {
+                    roots.live_blobs.insert(*bid);
+                }
+                for c in &sess.conflicts {
+                    if let Some(bid) = c.resolved_blob {
+                        roots.live_blobs.insert(bid);
+                    }
+                }
+            }
+        }
         tx.abort().map_err(|e| FsError::Io(e.to_string()))?;
         Ok(roots)
     }
@@ -2399,6 +2507,329 @@ impl MetadataStore for RouteCMetadataStore {
         Self::save_global_w(&tx, &global)?;
         tx.commit().map_err(|e| FsError::Io(e.to_string()))?;
         Ok(node)
+    }
+
+    fn publish_merge_commit(
+        &self,
+        volume: VolumeId,
+        branch: BranchId,
+        parents: Vec<CommitId>,
+        message: Option<String>,
+        summary: ChangeSummary,
+        now_ns: u64,
+    ) -> FsResult<CommitNode> {
+        let _g = self.write_lock.lock();
+        let tx = self.begin_write(self.durability == DurabilityMode::Durable)?;
+        let mut global = Self::load_global_w(&tx)?;
+        let b_meta = Self::load_branch_w(&tx, branch)?;
+        if b_meta.meta.volume_id != volume {
+            return Err(FsError::InvalidArgument(
+                "branch belongs to different volume".into(),
+            ));
+        }
+        if parents.is_empty() {
+            return Err(FsError::InvalidArgument(
+                "merge commit requires at least one parent".into(),
+            ));
+        }
+        for &parent in &parents {
+            let p_rec = Self::load_commit_w(&tx, parent)?;
+            if p_rec.node.volume_id != volume {
+                return Err(FsError::InvalidArgument(
+                    "parent commit belongs to different volume".into(),
+                ));
+            }
+        }
+        let node = self.publish_commit_with_lineage_in_tx(
+            &tx,
+            &mut global,
+            branch,
+            Some(parents),
+            None,
+            message,
+            summary,
+            now_ns,
+        )?;
+        Self::save_global_w(&tx, &global)?;
+        tx.commit().map_err(|e| FsError::Io(e.to_string()))?;
+        Ok(node)
+    }
+
+    fn put_merge_session(&self, session: StagedMergeSession) -> FsResult<()> {
+        let _g = self.write_lock.lock();
+        let tx = self.begin_write(self.durability == DurabilityMode::Durable)?;
+        let mut global = Self::load_global_w(&tx)?;
+        global
+            .merge_sessions
+            .retain(|s| s.session_id != session.session_id);
+        global.merge_sessions.push(session);
+        Self::save_global_w(&tx, &global)?;
+        tx.commit().map_err(|e| FsError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    fn get_merge_session(&self, session_id: MergeSessionId) -> FsResult<Option<StagedMergeSession>> {
+        let rx = self.db.begin_read().map_err(|e| FsError::Io(e.to_string()))?;
+        let global = Self::load_global_r(&rx)?;
+        Ok(global
+            .merge_sessions
+            .into_iter()
+            .find(|s| s.session_id == session_id))
+    }
+
+    fn list_merge_sessions(&self, branch: Option<BranchId>) -> FsResult<Vec<StagedMergeSession>> {
+        let rx = self.db.begin_read().map_err(|e| FsError::Io(e.to_string()))?;
+        let global = Self::load_global_r(&rx)?;
+        let mut out: Vec<StagedMergeSession> = global
+            .merge_sessions
+            .into_iter()
+            .filter(|s| branch.map_or(true, |b| s.target_branch == b))
+            .collect();
+        out.sort_by_key(|s| s.session_id.0);
+        Ok(out)
+    }
+
+    fn delete_merge_session(&self, session_id: MergeSessionId) -> FsResult<bool> {
+        let _g = self.write_lock.lock();
+        let tx = self.begin_write(self.durability == DurabilityMode::Durable)?;
+        let mut global = Self::load_global_w(&tx)?;
+        let before = global.merge_sessions.len();
+        global.merge_sessions.retain(|s| s.session_id != session_id);
+        let removed = global.merge_sessions.len() != before;
+        if removed {
+            Self::save_global_w(&tx, &global)?;
+            tx.commit().map_err(|e| FsError::Io(e.to_string()))?;
+        } else {
+            tx.abort().map_err(|e| FsError::Io(e.to_string()))?;
+        }
+        Ok(removed)
+    }
+
+    fn export_commit_tree(&self, commit: CommitId) -> FsResult<CommitTreeExport> {
+        let rx = self.db.begin_read().map_err(|e| FsError::Io(e.to_string()))?;
+        let rec = Self::load_commit_r(&rx, commit)?;
+        let mut inodes_opt: BTreeMap<u64, Option<InodeMeta>> = BTreeMap::new();
+        let mut dentries_opt: BTreeMap<(u64, String), Option<InodeId>> = BTreeMap::new();
+        Self::collect_commit_all_r(&rx, commit, &mut inodes_opt, &mut dentries_opt)?;
+        let inodes = inodes_opt.into_values().flatten().collect();
+        let dentries = dentries_opt
+            .into_iter()
+            .filter_map(|((parent, name), target)| {
+                target.map(|t| ExportedDentryRecord {
+                    parent: InodeId(parent),
+                    name,
+                    target: t,
+                })
+            })
+            .collect();
+        Ok(CommitTreeExport {
+            node: rec.node,
+            inodes,
+            dentries,
+        })
+    }
+
+    fn import_commit_snapshot(&self, export: CommitTreeExport) -> FsResult<()> {
+        let _g = self.write_lock.lock();
+        let tx = self.begin_write(self.durability == DurabilityMode::Durable)?;
+        let mut global = Self::load_global_w(&tx)?;
+        global.next_id = global.next_id.max(export.node.id.0.saturating_add(1));
+
+        let already = {
+            let ctab = tx
+                .open_table(COMMIT_TABLE)
+                .map_err(|e| FsError::Io(e.to_string()))?;
+            let exists = ctab
+                .get(export.node.id.0)
+                .map_err(|e| FsError::Io(e.to_string()))?
+                .is_some();
+            exists
+        };
+        if already {
+            Self::save_global_w(&tx, &global)?;
+            tx.commit().map_err(|e| FsError::Io(e.to_string()))?;
+            return Ok(());
+        }
+
+        let commit_id = export.node.id;
+        let rec = RcCommitRecord {
+            node: export.node,
+            origin_branch: BranchId(0),
+            rev: 0,
+            base_commit: None,
+            chain_depth: 0,
+        };
+        {
+            let mut ctab = tx
+                .open_table(COMMIT_TABLE)
+                .map_err(|e| FsError::Io(e.to_string()))?;
+            let cbytes = serde_json::to_vec(&rec).map_err(|e| FsError::Io(e.to_string()))?;
+            ctab.insert(commit_id.0, cbytes.as_slice())
+                .map_err(|e| FsError::Io(e.to_string()))?;
+        }
+        {
+            let mut snap_i = tx
+                .open_table(SNAP_INODES)
+                .map_err(|e| FsError::Io(e.to_string()))?;
+            for meta in export.inodes {
+                let id = meta.id.0;
+                let bytes =
+                    serde_json::to_vec(&Some(meta)).map_err(|e| FsError::Io(e.to_string()))?;
+                snap_i
+                    .insert((commit_id.0, id), bytes.as_slice())
+                    .map_err(|e| FsError::Io(e.to_string()))?;
+            }
+        }
+        {
+            let mut snap_d = tx
+                .open_table(SNAP_DENTRIES)
+                .map_err(|e| FsError::Io(e.to_string()))?;
+            for d in export.dentries {
+                let bytes = serde_json::to_vec(&Some(d.target))
+                    .map_err(|e| FsError::Io(e.to_string()))?;
+                snap_d
+                    .insert((commit_id.0, d.parent.0, d.name.as_str()), bytes.as_slice())
+                    .map_err(|e| FsError::Io(e.to_string()))?;
+            }
+        }
+
+        Self::save_global_w(&tx, &global)?;
+        tx.commit().map_err(|e| FsError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    fn advance_branch_head_checked(
+        &self,
+        branch_id: BranchId,
+        expected_head: CommitId,
+        expected_epoch: BranchEpoch,
+        new_head: CommitId,
+        summary: ChangeSummary,
+        now_ns: u64,
+    ) -> FsResult<BranchMeta> {
+        let _g = self.write_lock.lock();
+        let tx = self.begin_write(self.durability == DurabilityMode::Durable)?;
+        let mut global = Self::load_global_w(&tx)?;
+        let mut branch = Self::load_branch_w(&tx, branch_id)?;
+        let target = Self::load_commit_w(&tx, new_head)?;
+        if target.node.volume_id != branch.meta.volume_id {
+            return Err(FsError::InvalidArgument(
+                "new_head commit belongs to different volume".into(),
+            ));
+        }
+        if branch.meta.epoch != expected_epoch {
+            return Err(FsError::StaleEpoch);
+        }
+        if branch.meta.head_commit != expected_head {
+            return Err(FsError::SyncDiverged(format!(
+                "branch {:?} head {:?} != expected {:?}",
+                branch_id, branch.meta.head_commit, expected_head
+            )));
+        }
+
+        if !branch.active_snap_watermarks.is_empty() {
+            let mut inode_keys = Vec::new();
+            {
+                let hi = tx
+                    .open_table(HEAD_INODES)
+                    .map_err(|e| FsError::Io(e.to_string()))?;
+                for item in hi
+                    .range((branch_id.0, 0)..=(branch_id.0, u64::MAX))
+                    .map_err(|e| FsError::Io(e.to_string()))?
+                {
+                    let (k, _) = item.map_err(|e| FsError::Io(e.to_string()))?;
+                    inode_keys.push(InodeId(k.value().1));
+                }
+            }
+            for ino in inode_keys {
+                Self::preserve_watermarks_for_inode(&tx, &branch, ino)?;
+            }
+
+            let mut dentry_keys = Vec::new();
+            {
+                let hd = tx
+                    .open_table(HEAD_DENTRIES)
+                    .map_err(|e| FsError::Io(e.to_string()))?;
+                for item in hd
+                    .range((branch_id.0, 0, "")..=(branch_id.0, u64::MAX, "\u{10ffff}"))
+                    .map_err(|e| FsError::Io(e.to_string()))?
+                {
+                    let (k, _) = item.map_err(|e| FsError::Io(e.to_string()))?;
+                    let (_, p, name) = k.value();
+                    dentry_keys.push((InodeId(p), name.to_string()));
+                }
+            }
+            for (p, name) in dentry_keys {
+                Self::preserve_watermarks_for_dentry(&tx, &branch, p, &name)?;
+            }
+        }
+
+        {
+            let mut hi = tx
+                .open_table(HEAD_INODES)
+                .map_err(|e| FsError::Io(e.to_string()))?;
+            let keys: Vec<(u64, u64)> = hi
+                .range((branch_id.0, 0)..=(branch_id.0, u64::MAX))
+                .map_err(|e| FsError::Io(e.to_string()))?
+                .filter_map(|r| r.ok().map(|(k, _)| k.value()))
+                .collect();
+            for k in keys {
+                hi.remove(k).map_err(|e| FsError::Io(e.to_string()))?;
+            }
+        }
+        {
+            let mut hd = tx
+                .open_table(HEAD_DENTRIES)
+                .map_err(|e| FsError::Io(e.to_string()))?;
+            let keys: Vec<(u64, u64, String)> = hd
+                .range((branch_id.0, 0, "")..=(branch_id.0, u64::MAX, "\u{10ffff}"))
+                .map_err(|e| FsError::Io(e.to_string()))?
+                .filter_map(|r| {
+                    r.ok().map(|(k, _)| {
+                        let (a, b, c) = k.value();
+                        (a, b, c.to_string())
+                    })
+                })
+                .collect();
+            for (a, b, c) in keys {
+                hd.remove((a, b, c.as_str()))
+                    .map_err(|e| FsError::Io(e.to_string()))?;
+            }
+        }
+
+        branch.meta.head_commit = new_head;
+        branch.meta.active_rev += 1;
+        branch.head_rev += 1;
+        branch.base_commit = Some(new_head);
+        branch.active_snap_watermarks.clear();
+        Self::save_branch_w(&tx, &branch)?;
+
+        global.feed_seq += 1;
+        let seq = global.feed_seq;
+        let feed_entry = ChangeFeedEntry {
+            seq,
+            branch_id,
+            epoch: branch.meta.epoch,
+            commit_id: new_head,
+            summary,
+            created_ns: now_ns,
+        };
+        if let Some((_, feed)) = global.feeds.iter_mut().find(|(b, _)| *b == branch_id) {
+            if feed.entries.len() >= CHANGE_FEED_CAPACITY {
+                if let Some(ev) = feed.entries.pop_front() {
+                    feed.oldest_retained_seq = ev.seq;
+                }
+            }
+            feed.entries.push_back(feed_entry);
+        } else {
+            let mut feed = BranchFeedState::default();
+            feed.entries.push_back(feed_entry);
+            global.feeds.push((branch_id, feed));
+        }
+
+        Self::save_global_w(&tx, &global)?;
+        tx.commit().map_err(|e| FsError::Io(e.to_string()))?;
+        Ok(branch.meta)
     }
 }
 

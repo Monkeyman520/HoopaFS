@@ -1,10 +1,11 @@
 use fs_core::{
-    BackendCapabilities, BlobId, BlobState, BranchId, BranchMeta, ChangeFeedEntry, ChangeSummary,
-    CommitId, CommitNode, CommitOutcome, CURRENT_FORMAT_VERSION, DurabilityDevice, DurabilityMode,
-    FormatHeader, FsError, FsResult, InodeId, InodeMeta, LocationGeneration, LogicalLineageId,
-    MAGIC_CKPT, MAGIC_WAL, MetadataMemoryStats, MetadataStore, MutationPlan, ObjectRecord,
-    OperationId, PhysicalLocation, PoolId, ReaddirCookie, ReaddirPage, ReserveClass,
-    RetentionRoots, SnapshotId, SnapshotMeta, SyncAnchor, VolumeId,
+    BackendCapabilities, BlobId, BlobState, BranchEpoch, BranchId, BranchMeta, ChangeFeedEntry,
+    ChangeSummary, CommitId, CommitNode, CommitOutcome, CommitTreeExport, CURRENT_FORMAT_VERSION,
+    DurabilityDevice, DurabilityMode, FormatHeader, FsError, FsResult, InodeId, InodeMeta,
+    LocationGeneration, LogicalLineageId, MAGIC_CKPT, MAGIC_WAL, MergeSessionId,
+    MetadataMemoryStats, MetadataStore, MutationPlan, ObjectRecord, OperationId, PhysicalLocation,
+    PoolId, ReaddirCookie, ReaddirPage, ReserveClass, RetentionRoots, SnapshotId, SnapshotMeta,
+    StagedMergeSession, SyncAnchor, VolumeId,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -201,6 +202,25 @@ enum WalOp {
         message: Option<String>,
         created_ns: u64,
     },
+    PublishMergeCommit {
+        volume_id: VolumeId,
+        branch_id: BranchId,
+        parents: Vec<CommitId>,
+        message: Option<String>,
+        summary: ChangeSummary,
+        now_ns: u64,
+    },
+    PutMergeSession(StagedMergeSession),
+    DeleteMergeSession(MergeSessionId),
+    ImportCommitSnapshot(CommitTreeExport),
+    AdvanceBranchHeadChecked {
+        branch_id: BranchId,
+        expected_head: CommitId,
+        expected_epoch: BranchEpoch,
+        new_head: CommitId,
+        summary: ChangeSummary,
+        now_ns: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +259,8 @@ struct CheckpointPayload {
     objects: Vec<ObjectRecord>,
     feeds: Vec<(BranchId, BranchFeedState)>,
     op_cache: Vec<(OperationId, ([u8; 32], CommitOutcome))>,
+    #[serde(default)]
+    merge_sessions: Vec<StagedMergeSession>,
 }
 
 struct RouteDInner {
@@ -456,6 +478,9 @@ impl RouteDMetadataStore {
             s.op_order.push_back(op_id);
             s.op_cache.insert(op_id, entry);
         }
+        for sess in ckpt.merge_sessions {
+            s.merge_sessions.insert(sess.session_id, sess);
+        }
         s
     }
 
@@ -511,6 +536,7 @@ impl RouteDMetadataStore {
             objects: s.objects.values().cloned().collect(),
             feeds: s.feeds.iter().map(|(&k, v)| (k, v.clone())).collect(),
             op_cache,
+            merge_sessions: s.merge_sessions.values().cloned().collect(),
         }
     }
 
@@ -640,6 +666,49 @@ impl RouteDMetadataStore {
                     created_ns,
                 )?;
             }
+            WalOp::PublishMergeCommit {
+                volume_id,
+                branch_id,
+                parents,
+                message,
+                summary,
+                now_ns,
+            } => {
+                let _ = state.publish_merge_commit(
+                    volume_id,
+                    branch_id,
+                    parents,
+                    message,
+                    summary,
+                    now_ns,
+                )?;
+            }
+            WalOp::PutMergeSession(sess) => {
+                state.put_merge_session(sess);
+            }
+            WalOp::DeleteMergeSession(session_id) => {
+                let _ = state.delete_merge_session(session_id);
+            }
+            WalOp::ImportCommitSnapshot(export) => {
+                state.import_commit_snapshot(export)?;
+            }
+            WalOp::AdvanceBranchHeadChecked {
+                branch_id,
+                expected_head,
+                expected_epoch,
+                new_head,
+                summary,
+                now_ns,
+            } => {
+                let _ = state.advance_branch_head_checked(
+                    branch_id,
+                    expected_head,
+                    expected_epoch,
+                    new_head,
+                    summary,
+                    now_ns,
+                )?;
+            }
         }
         Ok(())
     }
@@ -723,6 +792,8 @@ impl MetadataStore for RouteDMetadataStore {
             supports_compaction: false,
             supports_ephemeral_checkpoints: true,
             supports_snapshots: true,
+            supports_full_encryption: false,
+            supports_keychain: false,
         }
     }
 
@@ -1318,5 +1389,120 @@ impl MetadataStore for RouteDMetadataStore {
             self.durability == DurabilityMode::Durable,
         )?;
         Ok(node)
+    }
+
+    fn publish_merge_commit(
+        &self,
+        volume: VolumeId,
+        branch: BranchId,
+        parents: Vec<CommitId>,
+        message: Option<String>,
+        summary: ChangeSummary,
+        now_ns: u64,
+    ) -> FsResult<CommitNode> {
+        let mut g = self.inner.lock();
+        let node = g.state.publish_merge_commit(
+            volume,
+            branch,
+            parents.clone(),
+            message.clone(),
+            summary.clone(),
+            now_ns,
+        )?;
+        self.append_wal(
+            &mut g,
+            WalOp::PublishMergeCommit {
+                volume_id: volume,
+                branch_id: branch,
+                parents,
+                message,
+                summary,
+                now_ns,
+            },
+            self.durability == DurabilityMode::Durable,
+        )?;
+        Ok(node)
+    }
+
+    fn put_merge_session(&self, session: StagedMergeSession) -> FsResult<()> {
+        let mut g = self.inner.lock();
+        g.state.put_merge_session(session.clone());
+        self.append_wal(
+            &mut g,
+            WalOp::PutMergeSession(session),
+            self.durability == DurabilityMode::Durable,
+        )
+    }
+
+    fn get_merge_session(&self, session_id: MergeSessionId) -> FsResult<Option<StagedMergeSession>> {
+        Ok(self.inner.lock().state.get_merge_session(session_id))
+    }
+
+    fn list_merge_sessions(&self, branch: Option<BranchId>) -> FsResult<Vec<StagedMergeSession>> {
+        Ok(self.inner.lock().state.list_merge_sessions(branch))
+    }
+
+    fn delete_merge_session(&self, session_id: MergeSessionId) -> FsResult<bool> {
+        let mut g = self.inner.lock();
+        let existed = g.state.delete_merge_session(session_id);
+        if existed {
+            self.append_wal(
+                &mut g,
+                WalOp::DeleteMergeSession(session_id),
+                self.durability == DurabilityMode::Durable,
+            )?;
+        }
+        Ok(existed)
+    }
+
+    fn export_commit_tree(&self, commit: CommitId) -> FsResult<CommitTreeExport> {
+        self.inner.lock().state.export_commit_tree(commit)
+    }
+
+    fn import_commit_snapshot(&self, export: CommitTreeExport) -> FsResult<()> {
+        let mut g = self.inner.lock();
+        let already = g.state.commits.contains_key(&export.node.id);
+        g.state.import_commit_snapshot(export.clone())?;
+        if !already {
+            self.append_wal(
+                &mut g,
+                WalOp::ImportCommitSnapshot(export),
+                self.durability == DurabilityMode::Durable,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn advance_branch_head_checked(
+        &self,
+        branch: BranchId,
+        expected_head: CommitId,
+        expected_epoch: BranchEpoch,
+        new_head: CommitId,
+        summary: ChangeSummary,
+        now_ns: u64,
+    ) -> FsResult<BranchMeta> {
+        let mut g = self.inner.lock();
+        let meta = g.state.advance_branch_head_checked(
+            branch,
+            expected_head,
+            expected_epoch,
+            new_head,
+            summary.clone(),
+            now_ns,
+        )?;
+        self.append_wal(
+            &mut g,
+            WalOp::AdvanceBranchHeadChecked {
+                branch_id: branch,
+                expected_head,
+                expected_epoch,
+                new_head,
+                summary,
+                now_ns,
+            },
+            self.durability == DurabilityMode::Durable,
+        )?;
+        Ok(meta)
     }
 }

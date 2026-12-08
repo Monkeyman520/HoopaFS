@@ -1,11 +1,12 @@
 use fs_core::{
-    CoreConfig, DurabilityMode, FilesystemProfile, FsResult, HoopaCore, INLINE_THRESHOLD_DEFAULT,
-    LayoutConfig, PACK_SEGMENT_SIZE_DEFAULT, PoolId, PoolReservesConfig, SharedBlobStore,
-    SharedMetadataStore,
+    AuditAction, AuditOutcome, CoreConfig, DurabilityMode, EncryptionPolicy, EncryptionScope,
+    FilesystemProfile, FsError, FsResult, HoopaCore, INLINE_THRESHOLD_DEFAULT, LayoutConfig,
+    PACK_SEGMENT_SIZE_DEFAULT, PoolId, PoolReservesConfig, SharedBlobStore, SharedMetadataStore,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::live_image::{LiveImageCryptoConfig, emit_audit};
 use crate::{
     DualRegionContainer, LocalDirBlobStore, MemoryBlobStore, MemoryMetadataStore, PackConfig,
     PackSegmentStore, RedbSingleFileStore, RouteCMetadataStore, RouteDMetadataStore,
@@ -68,7 +69,57 @@ impl Default for PoolOpenOptions {
 
 /// Static embedded pool builder assembling `fs-storage` backends into `HoopaCore`
 /// without any Daemon, RPC, or Tokio runtime (`ADR-0001`).
-pub fn open_pool(kind: StorageBackendKind, mut opts: PoolOpenOptions) -> FsResult<HoopaCore> {
+pub fn open_pool(kind: StorageBackendKind, opts: PoolOpenOptions) -> FsResult<HoopaCore> {
+    open_pool_with_crypto(kind, opts, None)
+}
+
+/// Static embedded pool builder assembling `fs-storage` backends into `HoopaCore`
+/// with optional Stage 5A `LiveImageCryptoConfig` (`SEC-013`, `INV-017`, `INV-025`).
+pub fn open_pool_with_crypto(
+    kind: StorageBackendKind,
+    mut opts: PoolOpenOptions,
+    crypto: Option<LiveImageCryptoConfig>,
+) -> FsResult<HoopaCore> {
+    let policy = crypto
+        .as_ref()
+        .map(|c| c.policy.clone())
+        .unwrap_or_else(EncryptionPolicy::default);
+    let audit = crypto.as_ref().and_then(|c| c.audit.clone());
+
+    if opts.profile.requires_full_encryption() && policy.scope != EncryptionScope::FullEncryption {
+        let err = FsError::CapabilityUnsupported(format!(
+            "profile {:?} requires FullEncryption policy, got {:?}",
+            opts.profile, policy.scope
+        ));
+        emit_audit(
+            audit.as_ref(),
+            AuditAction::KeyUnlock,
+            AuditOutcome::Denied,
+            Some(opts.pool_id),
+            err.to_string(),
+        );
+        return Err(err);
+    }
+
+    if policy.is_encrypted()
+        && !matches!(
+            kind,
+            StorageBackendKind::DualRegionImage { .. } | StorageBackendKind::RedbSingleFile { .. }
+        )
+    {
+        let err = FsError::CapabilityUnsupported(
+            "FullEncryption requested on backend without full encryption support".into(),
+        );
+        emit_audit(
+            audit.as_ref(),
+            AuditAction::KeyUnlock,
+            AuditOutcome::Denied,
+            Some(opts.pool_id),
+            err.to_string(),
+        );
+        return Err(err);
+    }
+
     let (meta, blob): (SharedMetadataStore, SharedBlobStore) = match kind {
         StorageBackendKind::Memory => (
             Arc::new(MemoryMetadataStore::new(opts.pool_id)),
@@ -105,12 +156,22 @@ pub fn open_pool(kind: StorageBackendKind, mut opts: PoolOpenOptions) -> FsResul
             (meta, blob)
         }
         StorageBackendKind::DualRegionImage { path } => {
-            let dual = Arc::new(DualRegionContainer::open_file(
-                &path,
-                opts.pool_id,
-                opts.durability,
-                opts.reserves,
-            )?);
+            let dual = if let Some(cfg) = crypto {
+                Arc::new(DualRegionContainer::open_file_encrypted(
+                    &path,
+                    opts.pool_id,
+                    opts.durability,
+                    opts.reserves,
+                    cfg,
+                )?)
+            } else {
+                Arc::new(DualRegionContainer::open_file(
+                    &path,
+                    opts.pool_id,
+                    opts.durability,
+                    opts.reserves,
+                )?)
+            };
             (dual.clone(), dual)
         }
         StorageBackendKind::RedbSingleFile {
@@ -119,16 +180,41 @@ pub fn open_pool(kind: StorageBackendKind, mut opts: PoolOpenOptions) -> FsResul
         } => {
             let thresh = inline_threshold.unwrap_or(INLINE_THRESHOLD_DEFAULT);
             opts.layout.inline_threshold = thresh;
-            let redb = Arc::new(RedbSingleFileStore::open_file(
-                &path,
-                opts.pool_id,
-                Some(thresh),
-                opts.durability,
-                opts.reserves,
-            )?);
+            let redb = if let Some(cfg) = crypto {
+                Arc::new(RedbSingleFileStore::open_file_encrypted(
+                    &path,
+                    opts.pool_id,
+                    Some(thresh),
+                    opts.durability,
+                    opts.reserves,
+                    cfg,
+                )?)
+            } else {
+                Arc::new(RedbSingleFileStore::open_file(
+                    &path,
+                    opts.pool_id,
+                    Some(thresh),
+                    opts.durability,
+                    opts.reserves,
+                )?)
+            };
             (redb.clone(), redb)
         }
     };
+
+    if let Err(err) =
+        opts.profile
+            .validate_encryption(&policy, &meta.capabilities(), &blob.capabilities())
+    {
+        emit_audit(
+            audit.as_ref(),
+            AuditAction::KeyUnlock,
+            AuditOutcome::Denied,
+            Some(opts.pool_id),
+            err.to_string(),
+        );
+        return Err(err);
+    }
 
     HoopaCore::new(
         meta,

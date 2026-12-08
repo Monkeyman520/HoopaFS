@@ -1,9 +1,10 @@
 use fs_core::{
-    BackendCapabilities, BlobId, BlobState, BranchId, BranchMeta, ChangeFeedEntry, ChangeSummary,
-    CommitId, CommitNode, CommitOutcome, FsError, FsResult, InodeId, InodeMeta, LocationGeneration,
-    LogicalLineageId, MetadataMemoryStats, MetadataStore, MutationPlan, OperationId,
-    PhysicalLocation, PoolId, ReaddirCookie, ReaddirPage, RetentionRoots, SnapshotId, SnapshotMeta,
-    SyncAnchor, VolumeId, ObjectRecord,
+    BackendCapabilities, BlobId, BlobState, BranchEpoch, BranchId, BranchMeta, ChangeFeedEntry,
+    ChangeSummary, CommitId, CommitNode, CommitOutcome, CommitTreeExport, FsError, FsResult,
+    InodeId, InodeMeta, LocationGeneration, LogicalLineageId, MergeSessionId, MetadataMemoryStats,
+    MetadataStore, MutationPlan, ObjectRecord, OperationId, PhysicalLocation, PoolId,
+    ReaddirCookie, ReaddirPage, RetentionRoots, SnapshotId, SnapshotMeta, StagedMergeSession,
+    SyncAnchor, VolumeId,
 };
 use parking_lot::RwLock;
 
@@ -31,6 +32,8 @@ impl MetadataStore for MemoryMetadataStore {
             supports_compaction: false,
             supports_ephemeral_checkpoints: true,
             supports_snapshots: true,
+            supports_full_encryption: false,
+            supports_keychain: false,
         }
     }
 
@@ -458,6 +461,64 @@ impl MetadataStore for MemoryMetadataStore {
             message,
             ChangeSummary::default(),
             created_ns,
+        )
+    }
+
+    fn publish_merge_commit(
+        &self,
+        volume: VolumeId,
+        branch: BranchId,
+        parents: Vec<CommitId>,
+        message: Option<String>,
+        summary: ChangeSummary,
+        now_ns: u64,
+    ) -> FsResult<CommitNode> {
+        self.state
+            .write()
+            .publish_merge_commit(volume, branch, parents, message, summary, now_ns)
+    }
+
+    fn put_merge_session(&self, session: StagedMergeSession) -> FsResult<()> {
+        self.state.write().put_merge_session(session);
+        Ok(())
+    }
+
+    fn get_merge_session(&self, session_id: MergeSessionId) -> FsResult<Option<StagedMergeSession>> {
+        Ok(self.state.read().get_merge_session(session_id))
+    }
+
+    fn list_merge_sessions(&self, branch: Option<BranchId>) -> FsResult<Vec<StagedMergeSession>> {
+        Ok(self.state.read().list_merge_sessions(branch))
+    }
+
+    fn delete_merge_session(&self, session_id: MergeSessionId) -> FsResult<bool> {
+        Ok(self.state.write().delete_merge_session(session_id))
+    }
+
+    fn export_commit_tree(&self, commit: CommitId) -> FsResult<CommitTreeExport> {
+        self.state.read().export_commit_tree(commit)
+    }
+
+    fn import_commit_snapshot(&self, export: CommitTreeExport) -> FsResult<()> {
+        self.state.write().import_commit_snapshot(export)
+    }
+
+    fn advance_branch_head_checked(
+        &self,
+        branch: BranchId,
+        expected_head: CommitId,
+        expected_epoch: BranchEpoch,
+        new_head: CommitId,
+        summary: ChangeSummary,
+        now_ns: u64,
+    ) -> FsResult<BranchMeta> {
+        self.state.write().advance_branch_head_checked(
+            branch,
+            expected_head,
+            expected_epoch,
+            new_head,
+            summary,
+            now_ns,
         )
     }
 }

@@ -97,6 +97,8 @@ impl BlobStore for LocalDirBlobStore {
             supports_compaction: false,
             supports_ephemeral_checkpoints: true,
             supports_snapshots: true,
+            supports_full_encryption: false,
+            supports_keychain: false,
         }
     }
 

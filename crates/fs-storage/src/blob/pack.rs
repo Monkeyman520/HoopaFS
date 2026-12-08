@@ -363,6 +363,8 @@ impl BlobStore for PackSegmentStore {
             supports_compaction: true,
             supports_ephemeral_checkpoints: true,
             supports_snapshots: true,
+            supports_full_encryption: false,
+            supports_keychain: false,
         }
     }
 
