@@ -3,7 +3,7 @@ pub mod macos;
 #[cfg(not(target_os = "macos"))]
 pub mod stub;
 
-use fs_core::FsResult;
+use fs_core::{FsError, FsResult};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -40,7 +40,11 @@ impl MacFuseMountConfig {
 /// Builds deterministic macFUSE mount options aligned with `FuseCoherenceMode` (`ADR-0011`, `INV-013`).
 pub fn build_macfuse_mount_args(cfg: &MacFuseMountConfig) -> FsResult<Vec<String>> {
     if let Some(ref pt) = cfg.passthrough {
-        pt.validate()?;
+        if pt.effective_mode() != fs_core::FusePassthroughMode::Disabled {
+            return Err(FsError::CapabilityUnsupported(
+                "Linux FUSE_PASSTHROUGH is not supported on macFUSE (INV-025)".into(),
+            ));
+        }
     }
     let ttl_secs = cfg.coherence.ttl().as_secs_f64();
     let mut opts = vec![
@@ -99,6 +103,7 @@ mod tests {
         cfg.passthrough = Some(FusePassthroughConfig {
             enabled: true,
             backing_fd_limit: 8,
+            ..Default::default()
         });
         assert!(matches!(
             build_macfuse_mount_args(&cfg).unwrap_err(),

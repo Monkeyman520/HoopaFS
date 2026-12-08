@@ -1,6 +1,9 @@
+pub mod client;
 pub mod rpc;
 pub mod server;
 pub mod xdr;
+
+pub use client::{NfsDirPlusEntry, NfsFattr3, NfsV3BlobStore, NfsV3Client, NfsV3FrozenLower};
 
 pub use rpc::{
     MOUNT_PROG, MOUNT_VERS, NFS_PROG, NFS_VERS, PMAP_PROG, PMAP_VERS, send_rpc_call,
@@ -586,6 +589,90 @@ mod tests {
         )
         .unwrap();
         drop(stream);
+        srv.stop();
+    }
+
+    #[test]
+    fn nfsv3_client_blob_store_and_frozen_lower_e2e() {
+        use fs_core::{BlobStore, FrozenLower, PoolReservesConfig, ReserveClass};
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("nfs_client_e2e.redb");
+        let core = Arc::new(
+            open_pool(
+                StorageBackendKind::RedbSingleFile {
+                    path: db_path,
+                    inline_threshold: None,
+                },
+                PoolOpenOptions::default(),
+            )
+            .unwrap(),
+        );
+        let (branch_id, _) = core.init_volume(VolumeId(12), 0o755).unwrap();
+        let ws = core.open_workspace(
+            WorkspaceId(12),
+            VolumeId(12),
+            branch_id,
+            ROOT_INODE_ID,
+            PortabilityProfile::Native,
+            CapabilitySet::read_write(),
+            QuotaConfig::default(),
+            false,
+        );
+        let sess = core.new_session(SessionId(12), WorkspaceId(12), "nfs-client");
+        let provider: Arc<dyn fs_core::FilesystemProvider> = core.fs().clone();
+
+        let mut srv = NfsV3Server::start(
+            Arc::clone(&core),
+            provider.clone(),
+            ws.clone(),
+            sess.clone(),
+            NfsV3Config::default(),
+        )
+        .unwrap();
+        let addr = srv.local_addr();
+
+        // Exercise NfsV3BlobStore over loopback TCP
+        let blob_store = NfsV3BlobStore::connect(
+            addr,
+            "/hoopafs",
+            "pool_blobs",
+            PoolReservesConfig::default(),
+            true,
+        )
+        .unwrap();
+        let caps = blob_store.capabilities();
+        assert!(caps.supports_remote_blob);
+        assert!(caps.supports_range_read);
+        assert!(!caps.shared_transaction_domain);
+
+        let bid = blob_store.allocate_blob_id();
+        let payload = b"hello-over-nfsv3-client-blob-store";
+        let loc = blob_store
+            .write_blob(bid, payload, ReserveClass::UserWrite)
+            .unwrap();
+        blob_store.verify_blob(&loc).unwrap();
+        assert_eq!(
+            blob_store.read_blob_range(&loc, 6, 4).unwrap().as_ref(),
+            b"over"
+        );
+
+        // Exercise NfsV3FrozenLower over loopback TCP
+        let lower = NfsV3FrozenLower::connect(addr, "/hoopafs").unwrap();
+        let dir_ino = lower
+            .lookup(lower.root_inode(), "pool_blobs")
+            .unwrap()
+            .unwrap();
+        let entries = lower.readdir(dir_ino).unwrap();
+        assert_eq!(entries.len(), 1);
+        let file_meta = lower.stat(entries[0].inode_id).unwrap();
+        assert_eq!(file_meta.size, payload.len() as u64);
+        assert_eq!(
+            lower.read_range(entries[0].inode_id, 0, payload.len()).unwrap().as_ref(),
+            payload
+        );
+
+        blob_store.delete_blob(&loc).unwrap();
         srv.stop();
     }
 }

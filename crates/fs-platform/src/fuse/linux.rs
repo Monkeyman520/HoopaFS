@@ -1,18 +1,18 @@
 use fs_core::{
     AdvisoryLockKind, BranchEpoch, BranchId, FallocateMode, FileStat, FilesystemProvider, FsError,
-    FsResult, HandleId, HoopaCore, InodeId, InvalidationHook, NodeKind, OpenFlags as CoreOpenFlags,
-    PosixLockRange, ReaddirCookie, SeekWhence, Session, SetAttr, Workspace, XattrSetFlags,
-    now_unix_ns,
+    FsResult, FusePassthroughMode, HandleId, HoopaCore, InodeId, InvalidationHook, NodeKind,
+    OpenFlags as CoreOpenFlags, PosixLockRange, ReaddirCookie, SeekWhence, Session, SetAttr,
+    Workspace, XattrSetFlags, now_unix_ns,
 };
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::FuseMountConfig;
+use super::{FuseMountConfig, probe_fuse_passthrough};
 
 const FUSE_ROOT_INO: u64 = 1;
 
@@ -121,6 +121,55 @@ fn time_or_now_to_ns(t: fuser::TimeOrNow, now_ns: u64) -> u64 {
     }
 }
 
+#[derive(Default)]
+struct PassthroughBackingCache {
+    limit: usize,
+    by_handle: HashMap<u64, Arc<fuser::BackingId>>,
+    by_inode: HashMap<u64, Weak<fuser::BackingId>>,
+}
+
+impl PassthroughBackingCache {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            by_handle: HashMap::new(),
+            by_inode: HashMap::new(),
+        }
+    }
+
+    fn get_or_open(
+        &mut self,
+        fuse_ino: u64,
+        fh: u64,
+        open_cb: impl FnOnce() -> std::io::Result<fuser::BackingId>,
+    ) -> std::io::Result<Arc<fuser::BackingId>> {
+        if let Some(existing) = self.by_inode.get(&fuse_ino).and_then(Weak::upgrade) {
+            self.by_handle.insert(fh, Arc::clone(&existing));
+            return Ok(existing);
+        }
+        if self.limit > 0 && self.by_handle.len() >= self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "passthrough backing_fd_limit reached",
+            ));
+        }
+        let id = Arc::new(open_cb()?);
+        self.by_inode.insert(fuse_ino, Arc::downgrade(&id));
+        self.by_handle.insert(fh, Arc::clone(&id));
+        Ok(id)
+    }
+
+    fn release(&mut self, fh: u64) {
+        self.by_handle.remove(&fh);
+        self.by_inode.retain(|_, w| w.strong_count() > 0);
+    }
+
+    fn clear(&mut self) {
+        self.by_handle.clear();
+        self.by_inode.clear();
+    }
+}
+
 struct FuseInner {
     core: Arc<HoopaCore>,
     provider: Arc<dyn FilesystemProvider>,
@@ -134,6 +183,11 @@ struct FuseInner {
     host_uid: u32,
     host_gid: u32,
     mmap_supported: AtomicBool,
+    passthrough_requested: bool,
+    passthrough_active: AtomicBool,
+    backing_cache: Arc<Mutex<PassthroughBackingCache>>,
+    passthrough_opens: AtomicU64,
+    passthrough_fallbacks: AtomicU64,
 }
 
 impl FuseInner {
@@ -250,6 +304,26 @@ impl fuser::Filesystem for HoopaFuseFs {
             self.inner.mmap_supported.store(supported, Ordering::Relaxed);
         } else {
             self.inner.mmap_supported.store(true, Ordering::Relaxed);
+        }
+        if self.inner.passthrough_requested {
+            let kernel_has = config
+                .capabilities()
+                .contains(fuser::InitFlags::FUSE_PASSTHROUGH);
+            if kernel_has
+                && config
+                    .add_capabilities(fuser::InitFlags::FUSE_PASSTHROUGH)
+                    .is_ok()
+            {
+                self.inner.passthrough_active.store(true, Ordering::Relaxed);
+            } else if matches!(
+                self.inner.cfg.passthrough.map(|p| p.effective_mode()),
+                Some(FusePassthroughMode::Required)
+            ) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "kernel FUSE session declined InitFlags::FUSE_PASSTHROUGH",
+                ));
+            }
         }
         Ok(())
     }
@@ -975,7 +1049,35 @@ impl fuser::Filesystem for HoopaFuseFs {
                 let fh = self.inner.next_fh.fetch_add(1, Ordering::Relaxed);
                 self.inner.handles.lock().insert(fh, h.id);
                 self.inner.record_inode(ino.0);
-                reply.opened(fuser::FileHandle(fh), self.inner.open_response_flags());
+                let resp_flags = self.inner.open_response_flags();
+                if self.inner.passthrough_active.load(Ordering::Relaxed) && !open_flags.write {
+                    if let Ok(Some(info)) = self.inner.provider.passthrough_backing_info(
+                        &self.inner.ws,
+                        &self.inner.sess,
+                        h.id,
+                    ) {
+                        if info.is_eligible() {
+                            let mut cache = self.inner.backing_cache.lock();
+                            if let Ok(backing_id) = cache.get_or_open(ino.0, fh, || {
+                                reply.open_backing(&info.file)
+                            }) {
+                                self.inner
+                                    .passthrough_opens
+                                    .fetch_add(1, Ordering::Relaxed);
+                                reply.opened_passthrough(
+                                    fuser::FileHandle(fh),
+                                    resp_flags,
+                                    &backing_id,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    self.inner
+                        .passthrough_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                reply.opened(fuser::FileHandle(fh), resp_flags);
             }
             Err(e) => reply.error(fuser::Errno::from_i32(fs_err_to_errno(&e))),
         }
@@ -1094,6 +1196,7 @@ impl fuser::Filesystem for HoopaFuseFs {
         _flush: bool,
         reply: fuser::ReplyEmpty,
     ) {
+        self.inner.backing_cache.lock().release(fh.0);
         if let Some(hid) = self.inner.handles.lock().remove(&fh.0) {
             let _ = self.inner.provider.close_scoped(
                 &self.inner.ws,
@@ -1206,6 +1309,7 @@ struct FuseRollbackHook {
     notifier: fuser::Notifier,
     known_inodes: Arc<Mutex<HashSet<u64>>>,
     known_entries: Arc<Mutex<HashSet<(u64, String)>>>,
+    backing_cache: Arc<Mutex<PassthroughBackingCache>>,
 }
 
 impl InvalidationHook for FuseRollbackHook {
@@ -1213,6 +1317,7 @@ impl InvalidationHook for FuseRollbackHook {
         if branch_id != self.branch_id {
             return;
         }
+        self.backing_cache.lock().clear();
         let _ = self.notifier.inc_epoch();
         let _ = self.notifier.inval_inode(fuser::INodeNo(FUSE_ROOT_INO), 0, 0);
         let inos: Vec<u64> = self.known_inodes.lock().iter().copied().collect();
@@ -1245,12 +1350,17 @@ impl FuserMount {
         session: Session,
         cfg: FuseMountConfig,
     ) -> FsResult<Self> {
-        if let Some(ref pt) = cfg.passthrough {
-            pt.validate()?;
-        }
+        let (passthrough_requested, backing_fd_limit) = if let Some(ref pt) = cfg.passthrough {
+            let probe = probe_fuse_passthrough();
+            let active = pt.resolve_with_probe(&probe)?;
+            (active, pt.backing_fd_limit)
+        } else {
+            (false, 0)
+        };
         let mountpoint = cfg.mountpoint.clone();
         let known_inodes = Arc::new(Mutex::new(HashSet::from([FUSE_ROOT_INO])));
         let known_entries = Arc::new(Mutex::new(HashSet::new()));
+        let backing_cache = Arc::new(Mutex::new(PassthroughBackingCache::new(backing_fd_limit)));
         let (host_uid, host_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let branch_id = workspace.branch_id;
 
@@ -1267,6 +1377,11 @@ impl FuserMount {
             host_uid,
             host_gid,
             mmap_supported: AtomicBool::new(!cfg.coherence.direct_io()),
+            passthrough_requested,
+            passthrough_active: AtomicBool::new(false),
+            backing_cache: Arc::clone(&backing_cache),
+            passthrough_opens: AtomicU64::new(0),
+            passthrough_fallbacks: AtomicU64::new(0),
         });
 
         let fs = HoopaFuseFs { inner: Arc::clone(&inner) };
@@ -1295,6 +1410,7 @@ impl FuserMount {
             notifier,
             known_inodes,
             known_entries,
+            backing_cache,
         });
         core.ver().register_invalidation_hook(Arc::clone(&hook));
 
@@ -1313,6 +1429,17 @@ impl FuserMount {
 
     pub fn mmap_supported(&self) -> bool {
         self.inner.mmap_supported.load(Ordering::Relaxed)
+    }
+
+    pub fn passthrough_active(&self) -> bool {
+        self.inner.passthrough_active.load(Ordering::Relaxed)
+    }
+
+    pub fn passthrough_stats(&self) -> (u64, u64) {
+        (
+            self.inner.passthrough_opens.load(Ordering::Relaxed),
+            self.inner.passthrough_fallbacks.load(Ordering::Relaxed),
+        )
     }
 }
 

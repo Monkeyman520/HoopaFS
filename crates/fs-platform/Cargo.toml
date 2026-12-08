@@ -11,6 +11,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 parking_lot.workspace = true
 bytes.workspace = true
+blake3.workspace = true
+crc32fast.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"

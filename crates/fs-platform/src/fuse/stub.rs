@@ -19,7 +19,7 @@ impl FuserMount {
         cfg: FuseMountConfig,
     ) -> FsResult<Self> {
         if let Some(ref pt) = cfg.passthrough {
-            pt.validate()?;
+            let _ = pt.validate()?;
         }
         let _ = cfg.mountpoint;
         Err(FsError::CapabilityUnsupported(format!(
@@ -34,5 +34,13 @@ impl FuserMount {
 
     pub fn mmap_supported(&self) -> bool {
         false
+    }
+
+    pub fn passthrough_active(&self) -> bool {
+        false
+    }
+
+    pub fn passthrough_stats(&self) -> (u64, u64) {
+        (0, 0)
     }
 }

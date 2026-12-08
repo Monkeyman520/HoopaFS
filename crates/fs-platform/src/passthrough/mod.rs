@@ -25,9 +25,9 @@ use fs_core::{
     AdvisoryLockKind, BatchOp, BranchEpoch, BranchId, CapabilityRegistry, CapabilitySet,
     ContentRevision, Dentry, DualTrackQuota, FallocateMode, FileStat, FilesystemProvider, FsError,
     FsResult, Generation, HandleFastPath, HandleId, HandleRegistry, HoopaCore, InodeId, IoThrottle,
-    NodeKind, OpPermitGuard, OpenFlags, OpenHandle, PortabilityProfile, PosixLockRange,
-    ProviderCapabilities, ROOT_INODE_ID, ReaddirCookie, ReaddirPage, RequiredCap, SeekWhence,
-    Session, SessionId, SetAttr, ThrottleBuckets, Workspace, WorkspaceId, XattrLimits,
+    NodeKind, OpPermitGuard, OpenFlags, OpenHandle, PassthroughBackingInfo, PortabilityProfile,
+    PosixLockRange, ProviderCapabilities, ROOT_INODE_ID, ReaddirCookie, ReaddirPage, RequiredCap,
+    SeekWhence, Session, SessionId, SetAttr, ThrottleBuckets, Workspace, WorkspaceId, XattrLimits,
     XattrSetFlags,
 };
 
@@ -1722,6 +1722,29 @@ impl FilesystemProvider for PassthroughProvider {
         self.handles
             .locks()
             .setlk(h.branch_id, h.inode_id, handle_id, req)
+    }
+
+    fn passthrough_backing_info(
+        &self,
+        ws: &Workspace,
+        sess: &Session,
+        handle_id: HandleId,
+    ) -> FsResult<Option<PassthroughBackingInfo>> {
+        let h = self.validate_handle(ws, sess, handle_id, RequiredCap::Read)?;
+        if h.is_dir || h.flags.write {
+            return Ok(None);
+        }
+        let Ok(cloned) = h.file.try_clone() else {
+            return Ok(None);
+        };
+        Ok(Some(PassthroughBackingInfo {
+            file: cloned,
+            is_read_only: !h.flags.write,
+            is_contiguous: true,
+            is_encrypted: false,
+            is_compressed: false,
+            has_dirty_buffers: false,
+        }))
     }
 }
 
