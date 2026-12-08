@@ -1,0 +1,23 @@
+[package]
+name = "fs-cluster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fs-core.workspace = true
+fs-storage.workspace = true
+tokio.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+blake3.workspace = true
+crc32fast.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

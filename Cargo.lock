@@ -655,7 +655,9 @@ dependencies = [
 name = "fs-cli"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "bytes",
+ "fs-cluster",
  "fs-core",
  "fs-crypto",
  "fs-image",
@@ -666,6 +668,27 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "fs-cluster"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "blake3",
+ "bytes",
+ "crc32fast",
+ "fs-core",
+ "fs-storage",
+ "parking_lot",
+ "rand 0.8.8",
+ "rand_chacha",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -753,6 +776,7 @@ dependencies = [
  "axum",
  "blake3",
  "bytes",
+ "fs-cluster",
  "fs-core",
  "fs-crypto",
  "fs-image",
@@ -1035,6 +1059,7 @@ dependencies = [
  "bytes",
  "flate2",
  "fs-cli",
+ "fs-cluster",
  "fs-core",
  "fs-crypto",
  "fs-image",
