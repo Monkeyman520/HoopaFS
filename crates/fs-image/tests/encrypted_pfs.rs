@@ -195,6 +195,7 @@ fn encrypted_pfs_roundtrip_both_ciphers_multi_git_xattrs_hardlinks_symlinks() {
             audit: Some(audit.clone()),
             passphrase: Some("hunter2-stage5".into()),
             slot_label: Some("primary".into()),
+            compression: None,
         };
 
         let p_branch = tmp.path().join("branch.pfs");

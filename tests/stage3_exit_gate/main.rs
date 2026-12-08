@@ -8,7 +8,7 @@ use fs_core::{
     SyncAnchor, VolumeId, WorkspaceId,
 };
 use fs_image::{
-    BackupLayoutKind, ExportOptions, FEATURE_P1_COMPRESSED, GitDependencyKind, ImageViewSelector,
+    BackupLayoutKind, ExportOptions, FEATURE_P1_INCREMENTAL, GitDependencyKind, ImageViewSelector,
     PfsEntry, PfsEntryKind, PfsHeader, PfsManifest, PfsMetadata, PfsTree, PortableImageLower,
     RestoreOptions, TargetHostPlatform, create_native_backup, export_branch, export_directory,
     export_pool, export_snapshot, export_volume, export_workspace, host_symlinks_supported,
@@ -336,7 +336,7 @@ fn stage3_inv_026_031_lazy_mount_and_adversarial_rejection() {
     // Adversarial rejection (INV-026):
     // 1. Unknown incompat_features
     let mut bad_feat_hdr = hdr;
-    bad_feat_hdr.incompat_features |= FEATURE_P1_COMPRESSED;
+    bad_feat_hdr.incompat_features |= FEATURE_P1_INCREMENTAL;
     let mut bad_feat = raw.clone();
     bad_feat[..176].copy_from_slice(&bad_feat_hdr.to_bytes());
     let bad_feat_pfs = tmp.path().join("bad_feat.pfs");
@@ -378,6 +378,7 @@ fn stage3_inv_026_031_lazy_mount_and_adversarial_rejection() {
         views: Vec::new(),
         portability_diagnostics: Vec::new(),
         git_report: Default::default(),
+        compressed_blocks: Vec::new(),
     };
     let evil_meta = PfsMetadata {
         trees: vec![PfsTree {

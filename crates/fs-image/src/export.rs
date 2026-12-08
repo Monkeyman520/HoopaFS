@@ -1,8 +1,8 @@
 use fs_core::{
-    AuditAction, AuditOutcome, BranchId, CommitId, EncryptionPolicy, FilesystemProvider, FsError,
-    FsResult, HoopaCore, InodeId, InodeMeta, KeyProvider, KeySlotId, KeySlotMeta, NodeKind,
-    PortabilityProfile, ROOT_INODE_ID, Session, SharedAuditSink, SharedKeyProvider, SnapshotId,
-    VolumeId, Workspace, now_unix_ns,
+    AuditAction, AuditOutcome, BranchId, CommitId, CompressionPolicy, EncryptionPolicy,
+    FilesystemProvider, FsError, FsResult, HoopaCore, InodeId, InodeMeta, KeyProvider, KeySlotId,
+    KeySlotMeta, NodeKind, PortabilityProfile, ROOT_INODE_ID, Session, SharedAuditSink,
+    SharedKeyProvider, SnapshotId, VolumeId, Workspace, now_unix_ns,
 };
 use fs_crypto::{KeySlotTable, MasterKey, PassphraseKeyProvider};
 use serde::{Deserialize, Serialize};
@@ -15,12 +15,12 @@ use zeroize::Zeroize;
 
 use crate::crypto::{
     PfsCryptoBootstrap, emit_pfs_audit, read_pfs_header_and_bootstrap,
-    rewrite_pfs_bootstrap_atomic, write_pfs_encrypted_atomic,
+    rewrite_pfs_bootstrap_atomic, write_pfs_encrypted_with_compression_atomic,
 };
 use crate::format::{
     ImageScope, ImageViewSummary, PfsBranchRecord, PfsCommitRecord, PfsEntry, PfsEntryKind,
     PfsExtentSlice, PfsHeader, PfsManifest, PfsMetadata, PfsSnapshotRecord, PfsTree,
-    PfsVolumeRecord, write_pfs_atomic,
+    PfsVolumeRecord, write_pfs_atomic, write_pfs_compressed_atomic,
 };
 use crate::git_diag::{enforce_git_policy, inspect_git_tree};
 use crate::portability::{TargetHostPlatform, ensure_tree_portable, validate_tree_portability};
@@ -35,6 +35,7 @@ pub struct ExportOptions {
     pub audit: Option<SharedAuditSink>,
     pub passphrase: Option<String>,
     pub slot_label: Option<String>,
+    pub compression: Option<CompressionPolicy>,
 }
 
 impl fmt::Debug for ExportOptions {
@@ -48,6 +49,7 @@ impl fmt::Debug for ExportOptions {
             .field("has_audit", &self.audit.is_some())
             .field("has_passphrase", &self.passphrase.is_some())
             .field("slot_label", &self.slot_label)
+            .field("compression", &self.compression)
             .finish()
     }
 }
@@ -63,6 +65,7 @@ impl Default for ExportOptions {
             audit: None,
             passphrase: None,
             slot_label: None,
+            compression: None,
         }
     }
 }
@@ -727,7 +730,7 @@ fn finalize_export(
         .collect();
 
     let total_logical_bytes: u64 = views.iter().map(|v| v.total_logical_bytes).sum();
-    let manifest = PfsManifest {
+    let mut manifest = PfsManifest {
         scope,
         portability: opts.portability,
         created_ns: opts.now_ns,
@@ -736,6 +739,7 @@ fn finalize_export(
         views,
         portability_diagnostics: all_portability_diags,
         git_report,
+        compressed_blocks: Vec::new(),
     };
     let metadata = PfsMetadata { trees, volumes };
     let header = match opts.encryption.as_ref().filter(|p| p.is_encrypted()) {
@@ -767,20 +771,37 @@ fn finalize_export(
                 providers.push(p.clone());
                 labels.push(lbl);
             }
-            let res = write_pfs_encrypted_atomic(
+            let res = write_pfs_encrypted_with_compression_atomic(
                 out_pfs,
                 &manifest,
                 &metadata,
                 &data.buf,
                 policy,
+                opts.compression.as_ref(),
                 &providers,
                 &labels,
                 opts.audit.as_ref(),
             );
             data.buf.zeroize();
-            res?
+            let (hdr, final_manifest) = res?;
+            manifest = final_manifest;
+            hdr
         }
-        None => write_pfs_atomic(out_pfs, &manifest, &metadata, &data.buf)?,
+        None => {
+            if let Some(comp) = opts.compression.as_ref().filter(|c| c.is_enabled()) {
+                let (hdr, final_manifest) = write_pfs_compressed_atomic(
+                    out_pfs,
+                    &manifest,
+                    &metadata,
+                    &data.buf,
+                    comp,
+                )?;
+                manifest = final_manifest;
+                hdr
+            } else {
+                write_pfs_atomic(out_pfs, &manifest, &metadata, &data.buf)?
+            }
+        }
     };
 
     let mut d = blake3::Hasher::new();

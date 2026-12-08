@@ -3,9 +3,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use fs_core::{
-    AuditAction, AuditEvent, AuditOutcome, CipherSuite, EncryptionPolicy, EncryptionScope,
-    FsError, FsResult, KeySlotId, KeySlotMeta, MAGIC_PFS, MAGIC_PFS_FOOTER, SharedAuditSink,
-    SharedKeyProvider, now_unix_ns,
+    AuditAction, AuditEvent, AuditOutcome, CipherSuite, CompressionPolicy, EncryptionPolicy,
+    EncryptionScope, FsError, FsResult, KeySlotId, KeySlotMeta, MAGIC_PFS, MAGIC_PFS_FOOTER,
+    SharedAuditSink, SharedKeyProvider, now_unix_ns,
 };
 use fs_crypto::{
     AAD_PFS_BLOCK, AAD_PFS_MANIFEST, AAD_PFS_METADATA, AeadCipher, EpochNonceAllocator,
@@ -16,10 +16,11 @@ use zeroize::Zeroizing;
 
 use crate::format::{
     CRYPTO_FLAG_FULL_ENCRYPTION, FEATURE_COMPAT_HARDLINK_XATTR, FEATURE_MERKLE_BLAKE3,
-    FEATURE_P1_ENCRYPTED, KNOWN_CRYPTO_BOOTSTRAP_FLAGS, MAX_CRYPTO_BOOTSTRAP_LEN, PFS_BLOCK_SIZE,
-    PFS_CRYPTO_BOOTSTRAP_HEADER_LEN, PFS_CRYPTO_BOOTSTRAP_MAGIC, PFS_CRYPTO_BOOTSTRAP_VERSION,
-    PFS_FOOTER_SIZE, PFS_FORMAT_VERSION, PFS_HEADER_SIZE, PfsFooter, PfsHeader, PfsManifest,
-    PfsMetadata, expected_encrypted_data_len, write_file_atomic,
+    FEATURE_P1_COMPRESSED, FEATURE_P1_ENCRYPTED, KNOWN_CRYPTO_BOOTSTRAP_FLAGS,
+    MAX_CRYPTO_BOOTSTRAP_LEN, PFS_AEAD_TAG_LEN, PFS_BLOCK_SIZE, PFS_CRYPTO_BOOTSTRAP_HEADER_LEN,
+    PFS_CRYPTO_BOOTSTRAP_MAGIC, PFS_CRYPTO_BOOTSTRAP_VERSION, PFS_FOOTER_SIZE, PFS_FORMAT_VERSION,
+    PFS_HEADER_SIZE, PfsCompressedBlockEntry, PfsFooter, PfsHeader, PfsManifest, PfsMetadata,
+    compress_pfs_blocks, expected_encrypted_data_len, write_file_atomic,
 };
 use crate::merkle::MerkleTree;
 
@@ -127,12 +128,20 @@ impl PfsCryptoBootstrap {
             )));
         }
         KeySlotTable::from_slots(self.slots.clone())?;
-        let expected_ct_len = expected_encrypted_data_len(self.plaintext_data_len)?;
-        if expected_ct_len != header.data_len {
-            return Err(FsError::CorruptionDetected(format!(
-                "encrypted data_len mismatch: header={}, expected_from_plaintext={expected_ct_len}",
-                header.data_len
-            )));
+        if header.is_compressed() {
+            if header.data_len < PFS_AEAD_TAG_LEN as u64 {
+                return Err(FsError::CorruptionDetected(
+                    "compressed+encrypted data_len smaller than AEAD tag".into(),
+                ));
+            }
+        } else {
+            let expected_ct_len = expected_encrypted_data_len(self.plaintext_data_len)?;
+            if expected_ct_len != header.data_len {
+                return Err(FsError::CorruptionDetected(format!(
+                    "encrypted data_len mismatch: header={}, expected_from_plaintext={expected_ct_len}",
+                    header.data_len
+                )));
+            }
         }
         Ok(())
     }
@@ -365,6 +374,7 @@ pub(crate) fn redacted_encrypted_manifest(
         views: Vec::new(),
         portability_diagnostics: Vec::new(),
         git_report: crate::format::GitWorkspaceReport::default(),
+        compressed_blocks: Vec::new(),
     }
 }
 
@@ -383,6 +393,34 @@ pub fn write_pfs_encrypted_atomic(
     slot_labels: &[String],
     audit: Option<&SharedAuditSink>,
 ) -> FsResult<PfsHeader> {
+    let (hdr, _) = write_pfs_encrypted_with_compression_atomic(
+        out_pfs,
+        manifest,
+        metadata,
+        data_buf,
+        policy,
+        None,
+        providers,
+        slot_labels,
+        audit,
+    )?;
+    Ok(hdr)
+}
+
+/// Executes `Compress-then-Encrypt` (`LZ4`/`Zstd` per `64 KiB` block -> AEAD -> BLAKE3 Merkle)
+/// and atomically writes an encrypted (optionally compressed) `.pfs` v1 file (`IMG-011`, `SEC-012`).
+#[allow(clippy::too_many_arguments)]
+pub fn write_pfs_encrypted_with_compression_atomic(
+    out_pfs: &Path,
+    manifest: &PfsManifest,
+    metadata: &PfsMetadata,
+    data_buf: &[u8],
+    policy: &EncryptionPolicy,
+    compression: Option<&CompressionPolicy>,
+    providers: &[SharedKeyProvider],
+    slot_labels: &[String],
+    audit: Option<&SharedAuditSink>,
+) -> FsResult<(PfsHeader, PfsManifest)> {
     if policy.scope != EncryptionScope::FullEncryption {
         return Err(FsError::CapabilityUnsupported(format!(
             "encrypted .pfs export requires EncryptionScope::FullEncryption, got {:?}",
@@ -468,12 +506,46 @@ pub fn write_pfs_encrypted_atomic(
         0
     };
 
+    let comp_enabled = compression.map(|c| c.is_enabled()).unwrap_or(false);
+    let incompat_features = if comp_enabled {
+        FEATURE_MERKLE_BLAKE3 | FEATURE_P1_ENCRYPTED | FEATURE_P1_COMPRESSED
+    } else {
+        FEATURE_MERKLE_BLAKE3 | FEATURE_P1_ENCRYPTED
+    };
+
+    let (block_payloads, comp_entries): (Vec<Vec<u8>>, Vec<PfsCompressedBlockEntry>) =
+        if let Some(comp) = compression.filter(|c| c.is_enabled()) {
+            let (comp_blocks, mut entries, _) = compress_pfs_blocks(data_buf, comp)?;
+            let mut enc_off = 0u64;
+            for entry in &mut entries {
+                entry.offset_in_data = enc_off;
+                entry.stored_len = entry
+                    .stored_len
+                    .checked_add(PFS_AEAD_TAG_LEN as u32)
+                    .ok_or_else(|| FsError::CorruptionDetected("encrypted stored_len overflow".into()))?;
+                enc_off = enc_off
+                    .checked_add(entry.stored_len as u64)
+                    .ok_or_else(|| FsError::CorruptionDetected("encrypted data_len overflow".into()))?;
+            }
+            (comp_blocks, entries)
+        } else {
+            let plain_chunks: Vec<Vec<u8>> = if data_buf.is_empty() {
+                vec![Vec::new()]
+            } else {
+                data_buf.chunks(PFS_BLOCK_SIZE).map(|s| s.to_vec()).collect()
+            };
+            (plain_chunks, Vec::new())
+        };
+
+    let mut final_manifest = manifest.clone();
+    final_manifest.compressed_blocks = comp_entries;
+
     // Build header template (offsets finalized below); AAD does not bind file offsets.
     let mut hdr = PfsHeader {
         magic: MAGIC_PFS,
         format_version: PFS_FORMAT_VERSION,
         compat_features,
-        incompat_features: FEATURE_MERKLE_BLAKE3 | FEATURE_P1_ENCRYPTED,
+        incompat_features,
         ro_compat_features: 0,
         block_size: PFS_BLOCK_SIZE as u32,
         crypto_bootstrap_flags: CRYPTO_FLAG_FULL_ENCRYPTION,
@@ -491,7 +563,7 @@ pub fn write_pfs_encrypted_atomic(
     };
 
     let manifest_plain = Zeroizing::new(
-        serde_json::to_vec(manifest).map_err(|e| FsError::Io(e.to_string()))?,
+        serde_json::to_vec(&final_manifest).map_err(|e| FsError::Io(e.to_string()))?,
     );
     let metadata_plain = Zeroizing::new(
         serde_json::to_vec(metadata).map_err(|e| FsError::Io(e.to_string()))?,
@@ -508,14 +580,9 @@ pub fn write_pfs_encrypted_atomic(
     let enc_metadata = cipher.seal(&metadata_key, &metadata_nonce, &metadata_aad, &metadata_plain)?;
     let metadata_hash = *blake3::hash(&enc_metadata).as_bytes();
 
-    let plain_chunks: Vec<&[u8]> = if data_buf.is_empty() {
-        vec![b""]
-    } else {
-        data_buf.chunks(PFS_BLOCK_SIZE).collect()
-    };
-    let mut enc_blocks: Vec<Vec<u8>> = Vec::with_capacity(plain_chunks.len());
+    let mut enc_blocks: Vec<Vec<u8>> = Vec::with_capacity(block_payloads.len());
     let mut enc_data_len = 0u64;
-    for (blk_idx, chunk) in plain_chunks.iter().enumerate() {
+    for (blk_idx, chunk) in block_payloads.iter().enumerate() {
         let blk_nonce = block_alloc.next_nonce(AAD_PFS_BLOCK, blk_idx as u64)?;
         let blk_aad = pfs_section_aad(
             &hdr,
@@ -594,7 +661,7 @@ pub fn write_pfs_encrypted_atomic(
         ),
     );
 
-    Ok(hdr)
+    Ok((hdr, final_manifest))
 }
 
 /// Reads and validates an encrypted `.pfs` header + `PfsCryptoBootstrap` without unlocking keys.

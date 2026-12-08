@@ -1,12 +1,12 @@
 use fs_core::{
-    BranchId, BranchMeta, CommitId, CommitNode, FsError, FsResult, MAGIC_PFS, MAGIC_PFS_FOOTER,
-    PFS_BLOCK_SIZE as CORE_PFS_BLOCK_SIZE, PoolId, PortabilityProfile, SnapshotId, SnapshotMeta,
-    SyncAnchor, VolumeId, WorkspaceId, XattrLimits,
+    BranchId, BranchMeta, CommitId, CommitNode, CompressionAlgorithm, CompressionPolicy, FsError,
+    FsResult, MAGIC_PFS, MAGIC_PFS_FOOTER, PFS_BLOCK_SIZE as CORE_PFS_BLOCK_SIZE, PoolId,
+    PortabilityProfile, SnapshotId, SnapshotMeta, SyncAnchor, VolumeId, WorkspaceId, XattrLimits,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use crate::merkle::MerkleTree;
@@ -23,7 +23,8 @@ pub const FEATURE_P1_COMPRESSED: u64 = 1 << 1;
 pub const FEATURE_P1_ENCRYPTED: u64 = 1 << 2;
 pub const FEATURE_P1_INCREMENTAL: u64 = 1 << 3;
 
-pub const KNOWN_INCOMPAT_FEATURES: u64 = FEATURE_MERKLE_BLAKE3 | FEATURE_P1_ENCRYPTED;
+pub const KNOWN_INCOMPAT_FEATURES: u64 =
+    FEATURE_MERKLE_BLAKE3 | FEATURE_P1_COMPRESSED | FEATURE_P1_ENCRYPTED;
 pub const KNOWN_RO_COMPAT_FEATURES: u64 = 0;
 
 pub const CRYPTO_FLAG_NONE: u32 = 0;
@@ -181,7 +182,15 @@ impl PfsHeader {
                     "encrypted pfs missing crypto bootstrap region".into(),
                 ));
             }
-            infer_plaintext_data_len(self.data_len)?;
+            if self.is_compressed() {
+                if self.data_len < PFS_AEAD_TAG_LEN as u64 {
+                    return Err(FsError::CorruptionDetected(
+                        "compressed+encrypted data_len smaller than AEAD tag".into(),
+                    ));
+                }
+            } else {
+                infer_plaintext_data_len(self.data_len)?;
+            }
         } else if self.crypto_bootstrap_flags != 0 {
             return Err(FsError::IncompatibleFormat(format!(
                 "unsupported crypto_bootstrap_flags {}",
@@ -254,6 +263,23 @@ impl PfsHeader {
 
     pub fn is_encrypted(&self) -> bool {
         (self.incompat_features & FEATURE_P1_ENCRYPTED) != 0
+    }
+
+    pub fn is_compressed(&self) -> bool {
+        (self.incompat_features & FEATURE_P1_COMPRESSED) != 0
+    }
+
+    pub fn expected_block_count_with_plaintext(&self, plaintext_data_len: Option<u64>) -> usize {
+        if self.is_compressed() {
+            let p = plaintext_data_len.unwrap_or(self.data_len);
+            if p == 0 {
+                1
+            } else {
+                p.div_ceil(PFS_BLOCK_SIZE as u64) as usize
+            }
+        } else {
+            self.expected_block_count()
+        }
     }
 
     pub fn expected_block_count(&self) -> usize {
@@ -548,6 +574,14 @@ pub struct PfsVolumeRecord {
     pub sync_anchors: Vec<SyncAnchor>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PfsCompressedBlockEntry {
+    pub offset_in_data: u64,
+    pub stored_len: u32,
+    pub raw_len: u32,
+    pub algorithm: CompressionAlgorithm,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PfsManifest {
     pub scope: ImageScope,
@@ -558,6 +592,8 @@ pub struct PfsManifest {
     pub views: Vec<ImageViewSummary>,
     pub portability_diagnostics: Vec<PortabilityDiagnostic>,
     pub git_report: GitWorkspaceReport,
+    #[serde(default)]
+    pub compressed_blocks: Vec<PfsCompressedBlockEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -746,6 +782,180 @@ pub fn replace_file_atomic(src_tmp: &Path, dst: &Path) -> FsResult<()> {
     fs::rename(src_tmp, dst).map_err(|e| FsError::Io(e.to_string()))
 }
 
+/// Compresses `data_buf` in `64 KiB` blocks with automatic incompressible-block skip (`IMG-011`).
+/// Returns `(stored_blocks, block_entries, total_stored_len)`.
+pub fn compress_pfs_blocks(
+    data_buf: &[u8],
+    policy: &CompressionPolicy,
+) -> FsResult<(Vec<Vec<u8>>, Vec<PfsCompressedBlockEntry>, u64)> {
+    policy.validate()?;
+    let chunks: Vec<&[u8]> = if data_buf.is_empty() {
+        vec![b""]
+    } else {
+        data_buf.chunks(PFS_BLOCK_SIZE).collect()
+    };
+
+    let mut out_blocks = Vec::with_capacity(chunks.len());
+    let mut entries = Vec::with_capacity(chunks.len());
+    let mut off = 0u64;
+
+    for chunk in chunks {
+        let raw_len = u32::try_from(chunk.len())
+            .map_err(|_| FsError::InvalidArgument("pfs block overflows u32".into()))?;
+        let (stored, algo) = if policy.is_enabled() && chunk.len() >= policy.min_compress_bytes {
+            let candidate = match policy.algorithm {
+                CompressionAlgorithm::None => chunk.to_vec(),
+                CompressionAlgorithm::Lz4 => lz4_flex::compress(chunk),
+                CompressionAlgorithm::Zstd => {
+                    zstd::stream::encode_all(chunk, policy.zstd_level)
+                        .map_err(|e| FsError::Io(format!("zstd compress block: {e}")))?
+                }
+            };
+            if candidate.len() * 100 >= chunk.len() * (policy.incompressible_ratio_pct as usize) {
+                (chunk.to_vec(), CompressionAlgorithm::None)
+            } else {
+                (candidate, policy.algorithm)
+            }
+        } else {
+            (chunk.to_vec(), CompressionAlgorithm::None)
+        };
+        let stored_len = u32::try_from(stored.len())
+            .map_err(|_| FsError::InvalidArgument("compressed block overflows u32".into()))?;
+        entries.push(PfsCompressedBlockEntry {
+            offset_in_data: off,
+            stored_len,
+            raw_len,
+            algorithm: algo,
+        });
+        off = off
+            .checked_add(stored_len as u64)
+            .ok_or_else(|| FsError::CorruptionDetected("compressed data_len overflow".into()))?;
+        out_blocks.push(stored);
+    }
+
+    Ok((out_blocks, entries, off))
+}
+
+/// Decompresses one `64 KiB` `.pfs` block verified by Merkle tree (`IMG-011`).
+pub fn decompress_pfs_block(
+    entry: &PfsCompressedBlockEntry,
+    stored: &[u8],
+) -> FsResult<Vec<u8>> {
+    if stored.len() != entry.stored_len as usize {
+        return Err(FsError::CorruptionDetected(format!(
+            "compressed block stored_len {} != index {}",
+            stored.len(),
+            entry.stored_len
+        )));
+    }
+    let out = match entry.algorithm {
+        CompressionAlgorithm::None => stored.to_vec(),
+        CompressionAlgorithm::Lz4 => lz4_flex::decompress(stored, entry.raw_len as usize)
+            .map_err(|e| FsError::CorruptionDetected(format!("lz4 pfs decompress: {e}")))?,
+        CompressionAlgorithm::Zstd => {
+            let mut dec = Vec::with_capacity(entry.raw_len as usize);
+            let mut reader = zstd::stream::Decoder::new(stored)
+                .map_err(|e| FsError::CorruptionDetected(format!("zstd pfs decoder: {e}")))?;
+            reader
+                .read_to_end(&mut dec)
+                .map_err(|e| FsError::CorruptionDetected(format!("zstd pfs decompress: {e}")))?;
+            dec
+        }
+    };
+    if out.len() != entry.raw_len as usize {
+        return Err(FsError::CorruptionDetected(format!(
+            "decompressed block len {} != expected raw_len {}",
+            out.len(),
+            entry.raw_len
+        )));
+    }
+    Ok(out)
+}
+
+/// Serializes and atomically writes an unencrypted `.pfs` v1 file with per-`64 KiB`-block
+/// compression (`FEATURE_P1_COMPRESSED`, `IMG-011`) and BLAKE3 Merkle tree over stored blocks.
+pub fn write_pfs_compressed_atomic(
+    out_pfs: &Path,
+    manifest: &PfsManifest,
+    metadata: &PfsMetadata,
+    data_buf: &[u8],
+    policy: &CompressionPolicy,
+) -> FsResult<(PfsHeader, PfsManifest)> {
+    let (blocks, entries, stored_data_len) = compress_pfs_blocks(data_buf, policy)?;
+    let mut final_manifest = manifest.clone();
+    final_manifest.compressed_blocks = entries;
+
+    let manifest_bytes =
+        serde_json::to_vec(&final_manifest).map_err(|e| FsError::Io(e.to_string()))?;
+    let metadata_bytes = serde_json::to_vec(metadata).map_err(|e| FsError::Io(e.to_string()))?;
+    let metadata_hash = *blake3::hash(&metadata_bytes).as_bytes();
+
+    let block_slices: Vec<&[u8]> = blocks.iter().map(Vec::as_slice).collect();
+    let tree = MerkleTree::build(&block_slices);
+    let merkle_bytes = serde_json::to_vec(&tree).map_err(|e| FsError::Io(e.to_string()))?;
+
+    let manifest_offset = PFS_HEADER_SIZE as u64;
+    let manifest_len = manifest_bytes.len() as u64;
+    let metadata_offset = manifest_offset + manifest_len;
+    let metadata_len = metadata_bytes.len() as u64;
+    let data_offset = metadata_offset + metadata_len;
+    let merkle_offset = data_offset + stored_data_len;
+    let merkle_len = merkle_bytes.len() as u64;
+
+    let has_hardlink_or_xattr = metadata.trees.iter().any(|t| {
+        t.entries
+            .iter()
+            .any(|e| e.nlink > 1 || e.canonical_inode_id.is_some() || !e.xattrs.is_empty())
+    });
+    let compat_features = if has_hardlink_or_xattr {
+        FEATURE_COMPAT_HARDLINK_XATTR
+    } else {
+        0
+    };
+    let mut hdr = PfsHeader {
+        magic: MAGIC_PFS,
+        format_version: PFS_FORMAT_VERSION,
+        compat_features,
+        incompat_features: FEATURE_MERKLE_BLAKE3 | FEATURE_P1_COMPRESSED,
+        ro_compat_features: 0,
+        block_size: PFS_BLOCK_SIZE as u32,
+        crypto_bootstrap_flags: 0,
+        manifest_offset,
+        manifest_len,
+        metadata_offset,
+        metadata_len,
+        data_offset,
+        data_len: stored_data_len,
+        merkle_offset,
+        merkle_len,
+        root_hash: tree.root,
+        metadata_hash,
+        header_crc32c: 0,
+    };
+    hdr.header_crc32c = hdr.compute_crc();
+    let hdr_bytes = hdr.to_bytes();
+    let footer = PfsFooter {
+        magic: MAGIC_PFS_FOOTER,
+        root_hash: tree.root,
+        metadata_hash,
+    }
+    .to_bytes();
+
+    write_file_atomic(out_pfs, |f| {
+        f.write_all(&hdr_bytes).map_err(|e| FsError::Io(e.to_string()))?;
+        f.write_all(&manifest_bytes).map_err(|e| FsError::Io(e.to_string()))?;
+        f.write_all(&metadata_bytes).map_err(|e| FsError::Io(e.to_string()))?;
+        for blk in &blocks {
+            f.write_all(blk).map_err(|e| FsError::Io(e.to_string()))?;
+        }
+        f.write_all(&merkle_bytes).map_err(|e| FsError::Io(e.to_string()))?;
+        f.write_all(&footer).map_err(|e| FsError::Io(e.to_string()))?;
+        Ok(())
+    })?;
+
+    Ok((hdr, final_manifest))
+}
+
 /// Serializes and atomically writes a complete `.pfs` v1 file with `64 KiB` BLAKE3 Merkle tree.
 pub fn write_pfs_atomic(
     out_pfs: &Path,
@@ -855,6 +1065,7 @@ mod tests {
             }],
             portability_diagnostics: Vec::new(),
             git_report: GitWorkspaceReport::default(),
+            compressed_blocks: Vec::new(),
         };
         let meta = PfsMetadata {
             trees: vec![PfsTree {
@@ -896,7 +1107,7 @@ mod tests {
 
         // Unknown incompat feature
         let mut bad_feat = hdr;
-        bad_feat.incompat_features |= FEATURE_P1_COMPRESSED;
+        bad_feat.incompat_features |= FEATURE_P1_INCREMENTAL;
         assert!(matches!(
             bad_feat.validate(raw.len() as u64),
             Err(FsError::IncompatibleFormat(_))

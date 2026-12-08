@@ -17,11 +17,10 @@ use crate::crypto::{PfsCryptoBootstrap, emit_pfs_audit};
 use crate::format::{
     ImageScope, ImageViewSelector, PFS_BLOCK_SIZE, PFS_ENCRYPTED_BLOCK_STRIDE, PfsEntry,
     PfsEntryKind, PfsHeader, PfsManifest, PfsMetadata, PfsTree, PfsVolumeRecord,
+    decompress_pfs_block,
 };
 use crate::git_diag::enforce_git_policy;
-use crate::lazy_mount::{
-    open_and_validate_envelope_with_options, read_exact_at, resolve_selected_tree,
-};
+use crate::lazy_mount::{open_and_validate_envelope_with_options, resolve_selected_tree};
 use crate::merkle::MerkleTree;
 use crate::portability::{TargetHostPlatform, ensure_tree_portable};
 
@@ -193,33 +192,94 @@ fn verify_and_load_data_with_options(
     allow_locked_encrypted: bool,
     actor: &str,
 ) -> FsResult<(ImageVerifyReport, Option<(PfsMetadata, Zeroizing<Vec<u8>>)>)> {
-    let mut env = open_and_validate_envelope_with_options(
+    let env = open_and_validate_envelope_with_options(
         pfs_path,
         key_providers,
         audit,
         allow_locked_encrypted,
         actor,
     )?;
-    let expected_blocks = env.header.expected_block_count();
     let is_encrypted = env.header.is_encrypted();
-    let mut data_buf = if retain_data {
-        let cap = env
-            .bootstrap
+    let is_compressed = env.header.is_compressed();
+    let expected_blocks = env.header.expected_block_count_with_plaintext(
+        env.bootstrap
             .as_ref()
-            .map(|b| b.plaintext_data_len as usize)
-            .unwrap_or(env.header.data_len as usize);
+            .map(|b| b.plaintext_data_len)
+            .or_else(|| {
+                if is_compressed {
+                    Some(env.manifest.total_unique_data_bytes)
+                } else {
+                    None
+                }
+            }),
+    );
+
+    if is_compressed && is_encrypted && !env.unlocked {
+        return Err(FsError::KeyLocked(
+            "compressed + encrypted .pfs requires keys to verify variable-length blocks".into(),
+        ));
+    }
+
+    let mut data_buf = if retain_data {
+        let cap = if is_compressed {
+            env.manifest.total_unique_data_bytes as usize
+        } else {
+            env.bootstrap
+                .as_ref()
+                .map(|b| b.plaintext_data_len as usize)
+                .unwrap_or(env.header.data_len as usize)
+        };
         Zeroizing::new(Vec::with_capacity(cap))
     } else {
         Zeroizing::new(Vec::new())
     };
 
-    if is_encrypted {
+    if is_compressed {
+        for (blk_idx, entry) in env.manifest.compressed_blocks.iter().enumerate() {
+            let raw_off = env.header.data_offset + entry.offset_in_data;
+            let stored = env.source.read_exact_at(raw_off, entry.stored_len as usize)?;
+            let proof = env.merkle.proof_for_block(blk_idx)?;
+            if let Err(e) = MerkleTree::verify_block(&stored, &proof, &env.header.root_hash) {
+                emit_pfs_audit(
+                    audit,
+                    AuditAction::IntegrityTamper,
+                    AuditOutcome::Failed,
+                    actor,
+                    format!("compressed block {blk_idx} merkle verification failed: {e}"),
+                );
+                return Err(e);
+            }
+            let decrypted = if let Some(ref crypto) = env.block_crypto {
+                match crypto.decrypt_block(&env.header, blk_idx, &stored) {
+                    Ok(pt) => Zeroizing::new(pt),
+                    Err(e) => {
+                        emit_pfs_audit(
+                            audit,
+                            AuditAction::DecryptionError,
+                            AuditOutcome::Failed,
+                            actor,
+                            format!("compressed block {blk_idx} AEAD decryption failed: {e}"),
+                        );
+                        return Err(e);
+                    }
+                }
+            } else {
+                Zeroizing::new(stored)
+            };
+            let mut dec_entry = *entry;
+            dec_entry.stored_len = decrypted.len() as u32;
+            let plain = Zeroizing::new(decompress_pfs_block(&dec_entry, &decrypted)?);
+            if retain_data {
+                data_buf.extend_from_slice(&plain);
+            }
+        }
+    } else if is_encrypted {
         let stride = PFS_ENCRYPTED_BLOCK_STRIDE as u64;
         for blk_idx in 0..expected_blocks {
             let blk_off = (blk_idx as u64) * stride;
             let blk_len = (env.header.data_len - blk_off).min(stride) as usize;
             let raw_off = env.header.data_offset + blk_off;
-            let ct_bytes = read_exact_at(&mut env.file, raw_off, blk_len)?;
+            let ct_bytes = env.source.read_exact_at(raw_off, blk_len)?;
             let proof = env.merkle.proof_for_block(blk_idx)?;
             if let Err(e) = MerkleTree::verify_block(&ct_bytes, &proof, &env.header.root_hash) {
                 emit_pfs_audit(
@@ -267,7 +327,7 @@ fn verify_and_load_data_with_options(
             let blk_off = (blk_idx as u64) * (PFS_BLOCK_SIZE as u64);
             let blk_len = (env.header.data_len - blk_off).min(PFS_BLOCK_SIZE as u64) as usize;
             let raw_off = env.header.data_offset + blk_off;
-            let bytes = read_exact_at(&mut env.file, raw_off, blk_len)?;
+            let bytes = env.source.read_exact_at(raw_off, blk_len)?;
             let proof = env.merkle.proof_for_block(blk_idx)?;
             if let Err(e) = MerkleTree::verify_block(&bytes, &proof, &env.header.root_hash) {
                 emit_pfs_audit(
@@ -285,7 +345,9 @@ fn verify_and_load_data_with_options(
         }
     }
 
-    let verified_data_bytes = if env.unlocked {
+    let verified_data_bytes = if is_compressed {
+        env.manifest.total_unique_data_bytes
+    } else if env.unlocked {
         env.bootstrap
             .as_ref()
             .map(|b| b.plaintext_data_len)
