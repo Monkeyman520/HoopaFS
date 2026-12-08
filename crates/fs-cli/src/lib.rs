@@ -1,4 +1,5 @@
 mod stage5;
+mod stage6;
 
 use fs_core::{
     BatchOp, BranchId, CapabilitySet, CommitId, DurabilityMode, EncryptionPolicy, EncryptionScope,
@@ -69,6 +70,7 @@ fn parse_profile(s: &str) -> FsResult<(FilesystemProfile, DurabilityMode)> {
         "portable" => Ok((FilesystemProfile::PortableWorkspace, DurabilityMode::Durable)),
         "durable" => Ok((FilesystemProfile::DurableStorage, DurabilityMode::Durable)),
         "high-throughput" => Ok((FilesystemProfile::HighThroughputData, DurabilityMode::Writeback)),
+        "remote" => Ok((FilesystemProfile::RemoteWorkspace, DurabilityMode::Durable)),
         "secure" => Ok((FilesystemProfile::SecureWorkspace, DurabilityMode::Durable)),
         _ => Err(FsError::InvalidArgument(format!("unknown profile {:?}", s))),
     }
@@ -349,6 +351,7 @@ fn execute_command(opts: &CliGlobalOpts, pos: &[String]) -> FsResult<String> {
         Some("passthrough") => return execute_passthrough_command(opts, &pos[1..]),
         Some("audit") => return stage5::execute_audit_command(opts, &pos[1..]),
         Some("sandbox") => return stage5::execute_sandbox_command(opts, &pos[1..]),
+        Some("stage6") => return stage6::execute_stage6_command(opts, &pos[1..]),
         _ => {}
     }
     let shared_audit = stage5::open_audit_sink(opts)?;
@@ -1597,4 +1600,5 @@ Commands:
   image restore <--target-dir <DIR>|--to-pool> [--selector <SEL>] [--portability native|portable] [--strict-git] [--overwrite] <PFS>
   image mount [--selector <SEL>] <PFS> <ls|cat|stat> <PATH>
   backup create [--layout <route-d-pack|route-d-dir|route-c-pack|route-c-dir|dual-region|redb-single>] [--overwrite] <BACKUP_DIR>
-  backup verify <BACKUP_DIR> | backup restore [--overwrite] <BACKUP_DIR> <TARGET_POOL_PATH>";
+  backup verify <BACKUP_DIR> | backup restore [--overwrite] <BACKUP_DIR> <TARGET_POOL_PATH>
+  stage6 capabilities|fuse-passthrough-probe|external-mount|pool-open|export-pfs|mount-archive|mount-remote-pfs ...";
