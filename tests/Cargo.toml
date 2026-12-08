@@ -40,11 +40,16 @@ path = "stage5_exit_gate/main.rs"
 name = "stage6_exit_gate"
 path = "stage6_exit_gate/main.rs"
 
+
+[[test]]
+name = "stage7_exit_gate"
+path = "stage7_exit_gate/main.rs"
 [dependencies]
 fs-core.workspace = true
 fs-crypto.workspace = true
 fs-storage.workspace = true
 fs-sync.workspace = true
+fs-cluster.workspace = true
 fs-platform.workspace = true
 fs-server.workspace = true
 fs-image.workspace = true
