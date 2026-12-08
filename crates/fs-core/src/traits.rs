@@ -9,7 +9,7 @@ use crate::types::{
     BlobId, BlobState, BranchEpoch, BranchId, CommitId, ContentRevision, DurabilityMode, Generation,
     InodeId, InodeMeta, LocationGeneration, LogicalLineageId, MergeSessionId, OperationId,
     PhysicalLocation, PoolCapacityStats, PoolId, ReaddirCookie, ReaddirPage, ReserveClass,
-    SnapshotId, StagedMergeSession, VolumeId,
+    SecurityDomainId, SnapshotId, StagedMergeSession, StorageTier, VolumeId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +56,12 @@ pub struct ObjectRecord {
     pub size: u64,
     pub exclusive_workspace_id: Option<u64>,
     pub created_rev: u64,
+    #[serde(default)]
+    pub storage_tier: StorageTier,
+    #[serde(default)]
+    pub content_hash: Option<[u8; 32]>,
+    #[serde(default)]
+    pub security_domain: Option<SecurityDomainId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,6 +413,10 @@ pub trait BlobStore: Send + Sync {
     }
     fn remove_segment(&self, _segment_id: u64) -> FsResult<()> {
         Ok(())
+    }
+    /// Queries whether an earlier remote/idempotent `OperationId` succeeded (`INV-024`).
+    fn query_operation_status(&self, _op_id: OperationId) -> FsResult<Option<PhysicalLocation>> {
+        Ok(None)
     }
 }
 

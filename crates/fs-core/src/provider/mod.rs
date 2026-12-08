@@ -11,6 +11,7 @@ pub use managed::{ManagedProvider, SetAttr};
 pub use overlay::OverlayProvider;
 
 use bytes::Bytes;
+use std::fs::File;
 use std::sync::Arc;
 
 use crate::error::FsResult;
@@ -22,6 +23,27 @@ use crate::types::{
     AdvisoryLockKind, FallocateMode, FileStat, HandleId, InodeId, OpenFlags, PosixLockRange,
     ReaddirCookie, ReaddirPage, SeekWhence, XattrSetFlags,
 };
+
+/// Backing host file descriptor metadata for Linux `FUSE_PASSTHROUGH` eligibility checks (`ADR-0017`).
+#[derive(Debug)]
+pub struct PassthroughBackingInfo {
+    pub file: File,
+    pub is_read_only: bool,
+    pub is_contiguous: bool,
+    pub is_encrypted: bool,
+    pub is_compressed: bool,
+    pub has_dirty_buffers: bool,
+}
+
+impl PassthroughBackingInfo {
+    pub fn is_eligible(&self) -> bool {
+        self.is_read_only
+            && self.is_contiguous
+            && !self.is_encrypted
+            && !self.is_compressed
+            && !self.has_dirty_buffers
+    }
+}
 
 /// Unified filesystem provider contract shared across `ManagedProvider` and `OverlayProvider`
 /// (`ADR-0001`, `ADR-0013`). All protocols (`SDK`, `MCP`, `Linux FUSE`, `HTTP`) consume this seam.
@@ -460,5 +482,16 @@ pub trait FilesystemProvider: Send + Sync {
         _req: PosixLockRange,
     ) -> FsResult<()> {
         Err(FsError::NotSupported)
+    }
+
+    /// Returns an optional immutable host backing file descriptor for Linux `FUSE_PASSTHROUGH` (`ADR-0017`).
+    /// Never bypasses `INV-021`: callers must still execute open-time capability/quota/epoch checks.
+    fn passthrough_backing_info(
+        &self,
+        _ws: &Workspace,
+        _sess: &Session,
+        _handle_id: HandleId,
+    ) -> FsResult<Option<PassthroughBackingInfo>> {
+        Ok(None)
     }
 }

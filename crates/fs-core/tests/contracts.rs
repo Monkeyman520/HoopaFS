@@ -408,3 +408,149 @@ fn change_feed_hub_filters_lags_and_notifies_rollback() {
         } if *branch_id == br
     ));
 }
+
+#[test]
+fn stage6_capabilities_policies_and_serde_compat() {
+    use fs_core::{
+        CompressionAlgorithm, CompressionPolicy, DedupPolicy, EncryptionPolicy, ObjectRecord,
+        BlobId, BlobState, LocationGeneration, PhysicalLocation, SecurityDomainId, StorageTier,
+    };
+
+    // Legacy BackendCapabilities without Stage 6 fields deserializes cleanly.
+    let mut legacy_caps = serde_json::to_value(BackendCapabilities::default()).unwrap();
+    for k in [
+        "supports_compression",
+        "supports_dedup",
+        "supports_tiering",
+        "supports_remote_blob",
+        "supports_registered_io",
+        "supports_fuse_passthrough",
+    ] {
+        legacy_caps.as_object_mut().unwrap().remove(k);
+    }
+    let decoded_caps: BackendCapabilities = serde_json::from_value(legacy_caps).unwrap();
+    assert!(!decoded_caps.supports_remote_blob);
+    assert!(!decoded_caps.supports_compression);
+    assert!(!decoded_caps.supports_dedup);
+
+    // Legacy ObjectRecord without Stage 6 fields deserializes cleanly.
+    let mut legacy_obj = serde_json::to_value(ObjectRecord {
+        blob_id: BlobId(1),
+        state: BlobState::Published,
+        location: PhysicalLocation {
+            segment_id: 1,
+            offset: 0,
+            len: 12,
+            location_gen: LocationGeneration(1),
+            crc32c: 0,
+        },
+        size: 12,
+        exclusive_workspace_id: None,
+        created_rev: 1,
+        storage_tier: StorageTier::Hot,
+        content_hash: None,
+        security_domain: None,
+    })
+    .unwrap();
+    for k in ["storage_tier", "content_hash", "security_domain"] {
+        legacy_obj.as_object_mut().unwrap().remove(k);
+    }
+    let decoded_obj: ObjectRecord = serde_json::from_value(legacy_obj).unwrap();
+    assert_eq!(decoded_obj.storage_tier, StorageTier::Hot);
+    assert!(decoded_obj.content_hash.is_none());
+
+    // RemoteWorkspace rejects non-remote backends (INV-025).
+    let local_caps = BackendCapabilities::default();
+    let remote_caps = BackendCapabilities {
+        supports_remote_blob: true,
+        supports_compression: true,
+        supports_dedup: true,
+        supports_full_encryption: true,
+        ..Default::default()
+    };
+    let err = FilesystemProfile::RemoteWorkspace
+        .validate_stage6(
+            &local_caps,
+            &local_caps,
+            &EncryptionPolicy::default(),
+            &CompressionPolicy::default(),
+            &DedupPolicy::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, FsError::CapabilityUnsupported(_)));
+
+    // FullEncryption disables dedup by default unless explicitly opted in.
+    let full_enc = EncryptionPolicy::full_default();
+    let dedup_default = DedupPolicy::for_domain(SecurityDomainId(42));
+    assert!(!dedup_default.is_effective(&full_enc));
+    let err_dedup = FilesystemProfile::RemoteWorkspace
+        .validate_stage6(
+            &remote_caps,
+            &remote_caps,
+            &full_enc,
+            &CompressionPolicy::zstd(3),
+            &dedup_default,
+        )
+        .unwrap_err();
+    assert!(matches!(err_dedup, FsError::CapabilityUnsupported(_)));
+
+    let mut dedup_opt_in = dedup_default.clone();
+    dedup_opt_in.allow_under_full_encryption = true;
+    assert!(dedup_opt_in.is_effective(&full_enc));
+    let needs_audit = FilesystemProfile::RemoteWorkspace
+        .validate_stage6(
+            &remote_caps,
+            &remote_caps,
+            &full_enc,
+            &CompressionPolicy {
+                algorithm: CompressionAlgorithm::Lz4,
+                ..Default::default()
+            },
+            &dedup_opt_in,
+        )
+        .unwrap();
+    assert!(needs_audit);
+}
+
+#[test]
+fn registered_buffer_pool_and_io_ring_enforce_bounds() {
+    use fs_core::{
+        IoOp, IoSubmissionRing, RegisteredBufferConfig, RegisteredBufferPool,
+    };
+
+    let pool = RegisteredBufferPool::new(RegisteredBufferConfig {
+        slot_count: 2,
+        slot_size: 4096,
+    })
+    .unwrap();
+
+    let mut b1 = pool.acquire().unwrap();
+    b1.as_mut_slice()[..4].copy_from_slice(b"test");
+    let b2 = pool.acquire().unwrap();
+    assert!(matches!(pool.acquire().unwrap_err(), FsError::WouldBlock(_)));
+    drop(b1);
+    drop(b2);
+    let b3 = pool.acquire().unwrap();
+    let stats = pool.stats();
+    assert_eq!(stats.acquisitions, 3);
+    assert_eq!(stats.pool_reuses, 1);
+    assert_eq!(stats.bytes_reused, 4096);
+
+    let ring = IoSubmissionRing::new(1).unwrap();
+    assert_eq!(ring.max_depth(), 1);
+    assert_eq!(ring.pending(), 0);
+    ring.enqueue(IoOp::Read {
+        handle_id: fs_core::HandleId(1),
+        offset: 0,
+        len: 4,
+        buffer: b3,
+    })
+    .unwrap();
+    assert_eq!(ring.pending(), 1);
+    let err = ring
+        .enqueue(IoOp::Stat {
+            handle_id: fs_core::HandleId(1),
+        })
+        .unwrap_err();
+    assert!(matches!(err, FsError::WouldBlock(_)));
+}

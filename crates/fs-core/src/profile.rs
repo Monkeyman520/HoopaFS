@@ -1,10 +1,10 @@
-use crate::security::{EncryptionPolicy, EncryptionScope};
+use crate::security::{CompressionPolicy, DedupPolicy, EncryptionPolicy, EncryptionScope};
 use crate::types::ContainmentLevel;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FsError, FsResult};
 
-/// Explicit backend capability declaration (INV-025, ADR-0003).
+/// Explicit backend capability declaration (INV-025, ADR-0003, ADR-0017).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendCapabilities {
     pub durable_persistence: bool,
@@ -17,6 +17,18 @@ pub struct BackendCapabilities {
     pub supports_full_encryption: bool,
     #[serde(default)]
     pub supports_keychain: bool,
+    #[serde(default)]
+    pub supports_compression: bool,
+    #[serde(default)]
+    pub supports_dedup: bool,
+    #[serde(default)]
+    pub supports_tiering: bool,
+    #[serde(default)]
+    pub supports_remote_blob: bool,
+    #[serde(default)]
+    pub supports_registered_io: bool,
+    #[serde(default)]
+    pub supports_fuse_passthrough: bool,
 }
 
 impl Default for BackendCapabilities {
@@ -30,6 +42,12 @@ impl Default for BackendCapabilities {
             supports_snapshots: true,
             supports_full_encryption: false,
             supports_keychain: false,
+            supports_compression: false,
+            supports_dedup: false,
+            supports_tiering: false,
+            supports_remote_blob: false,
+            supports_registered_io: false,
+            supports_fuse_passthrough: false,
         }
     }
 }
@@ -135,5 +153,41 @@ impl FilesystemProfile {
             ));
         }
         Ok(())
+    }
+
+    /// Validates Stage 6 capabilities (`RemoteWorkspace`, compression, same-domain dedup) (`INV-025`, `ADR-0017`).
+    /// Returns `Ok(true)` when dedup under `FullEncryption` was explicitly opted in and requires an audit warning.
+    pub fn validate_stage6(
+        &self,
+        meta_caps: &BackendCapabilities,
+        blob_caps: &BackendCapabilities,
+        encryption: &EncryptionPolicy,
+        compression: &CompressionPolicy,
+        dedup: &DedupPolicy,
+    ) -> FsResult<bool> {
+        self.validate_encryption(encryption, meta_caps, blob_caps)?;
+        compression.validate()?;
+        if *self == Self::RemoteWorkspace
+            && !(blob_caps.supports_remote_blob || blob_caps.supports_tiering)
+        {
+            return Err(FsError::CapabilityUnsupported(
+                "RemoteWorkspace profile requires a remote or tiered blob backend".into(),
+            ));
+        }
+        if compression.is_enabled() && !blob_caps.supports_compression {
+            return Err(FsError::CapabilityUnsupported(format!(
+                "compression {:?} requested on blob backend without supports_compression",
+                compression.algorithm
+            )));
+        }
+        if dedup.enabled {
+            if !blob_caps.supports_dedup {
+                return Err(FsError::CapabilityUnsupported(
+                    "deduplication requested on blob backend without supports_dedup".into(),
+                ));
+            }
+            return dedup.validate(encryption);
+        }
+        Ok(false)
     }
 }

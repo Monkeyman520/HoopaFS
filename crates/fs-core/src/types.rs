@@ -45,6 +45,7 @@ define_id!(OperationId);
 define_id!(TxgId);
 define_id!(LogicalLineageId);
 define_id!(MergeSessionId);
+define_id!(SecurityDomainId);
 
 /// Frozen Stage 0 layout constants (ADR-0009).
 pub const INLINE_THRESHOLD_DEFAULT: usize = 1024;
@@ -704,4 +705,33 @@ pub struct StagedMergeSession {
     pub conflicts: Vec<StagedMergeConflict>,
     pub clean_merged_paths: Vec<String>,
     pub created_ns: u64,
+}
+
+/// Supported independent segment/block compression codecs (`IMG-011`, Stage 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompressionAlgorithm {
+    #[default]
+    None,
+    Lz4,
+    Zstd,
+}
+
+/// Physical storage tier placement (`TieredBlobStore`, Stage 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageTier {
+    #[default]
+    Hot,
+    Cold,
+}
+
+/// Linux `FUSE_PASSTHROUGH` activation policy (`ADR-0011`, `ADR-0017`, `INV-025`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FusePassthroughMode {
+    #[default]
+    Disabled,
+    Opportunistic,
+    Required,
 }

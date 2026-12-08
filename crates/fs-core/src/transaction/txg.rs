@@ -8,7 +8,9 @@ use crate::profile::FilesystemProfile;
 use crate::traits::{
     CommitOutcome, MetaOp, MutationPlan, ObjectRecord, SharedBlobStore, SharedMetadataStore,
 };
-use crate::types::{BlobState, BranchId, DurabilityMode, OperationId, ReserveClass, TxgId};
+use crate::types::{
+    BlobState, BranchId, DurabilityMode, OperationId, ReserveClass, StorageTier, TxgId,
+};
 
 /// Transaction Group lifecycle state machine (TX-001, ADR-0003).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +122,9 @@ impl TxgCoordinator {
             size: data.len() as u64,
             exclusive_workspace_id,
             created_rev: active_rev,
+            storage_tier: StorageTier::Hot,
+            content_hash: None,
+            security_domain: None,
         })
     }
 

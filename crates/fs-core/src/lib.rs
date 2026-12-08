@@ -23,7 +23,11 @@ pub use format::{
     MAGIC_PACK, MAGIC_REDB, MAGIC_WAL,
     MAGIC_BACKUP, MAGIC_PFS, MAGIC_PFS_FOOTER, PFS_BLOCK_SIZE,
 };
-pub use io::{HandleFastPath, HandleRegistry, OpenHandle};
+pub use io::{
+    HandleFastPath, HandleRegistry, IoCompletion, IoCompletionResult, IoOp, IoSubmissionRing,
+    OpenHandle, RegisteredBuffer, RegisteredBufferConfig, RegisteredBufferPool,
+    RegisteredBufferPoolStats,
+};
 pub use isolation::{
     CapabilityRegistry, CapabilitySet, DualTrackQuota, Namespace, OpPermitGuard, QuotaConfig,
     RequiredCap, Session, Workspace, WorkspaceQuotaUsage,
@@ -42,12 +46,14 @@ pub use profile::{
 pub use provider::{
     AdvisoryLockManager,
     BatchOp, FilesystemProvider, FrozenLower, LowerNodeMeta, LowerOrigin, ManagedProvider,
-    OverlayProvider, SetAttr, SnapshotLower, batch_write, execute_apply_batch,
+    OverlayProvider, PassthroughBackingInfo, SetAttr, SnapshotLower, batch_write,
+    execute_apply_batch,
 };
 pub use security::{
-    AuditAction, AuditEvent, AuditOutcome, AuditSink, CipherSuite, EncryptionPolicy,
-    EncryptionScope, KdfParams, KeyProvider, KeySlotId, KeySlotKind, KeySlotMeta, KmsProvider,
-    NoopAuditSink, SharedAuditSink, SharedKeyProvider, SharedKmsProvider,
+    AuditAction, AuditEvent, AuditOutcome, AuditSink, CipherSuite, CompressionPolicy, DedupPolicy,
+    EncryptionPolicy, EncryptionScope, KdfParams, KeyProvider, KeySlotId, KeySlotKind,
+    KeySlotMeta, KmsProvider, NoopAuditSink, SharedAuditSink, SharedKeyProvider,
+    SharedKmsProvider, TieringPolicy,
 };
 pub use state::{BranchStateSnapshot, ThreeStateTracker};
 pub use traits::{
@@ -65,12 +71,13 @@ pub use types::{
     MAX_NLINK, MergeConflictKind, MergeSessionId, PosixLockRange, SeekWhence, StagedMergeConflict,
     StagedMergeSession, StagedMergeStatus, ThrottleConfig, ThrottleMode, XattrLimits,
     XattrSetFlags,
-    AtimePolicy, BlobId, BlobState, BranchEpoch, BranchId, CheckpointId, CommitId, ContentRevision,
-    DEFAULT_CHUNK_SIZE, Dentry, DurabilityMode, ExtentEntry, FileStat, Generation, HandleId,
-    INLINE_THRESHOLD_DEFAULT, INLINE_THRESHOLD_MAX, InodeId, InodeMeta, LocationGeneration,
-    LogicalLineageId, LowerExtentRef, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, NodeKind,
-    OVERLAY_LOWER_INO_BASE, OpenFlags, OperationId, PACK_SEGMENT_SIZE_DEFAULT,
-    PACK_SEGMENT_SIZE_MAX, PACK_SEGMENT_SIZE_MIN, PhysicalLocation, PoolCapacityStats, PoolId,
-    PoolReservesConfig, ROOT_INODE_ID, ReaddirCookie, ReaddirPage, ReserveClass, SessionId,
-    SnapshotId, TxgId, VolumeId, WorkspaceId,
+    AtimePolicy, BlobId, BlobState, BranchEpoch, BranchId, CheckpointId, CommitId,
+    CompressionAlgorithm, ContentRevision, DEFAULT_CHUNK_SIZE, Dentry, DurabilityMode, ExtentEntry,
+    FileStat, FusePassthroughMode, Generation, HandleId, INLINE_THRESHOLD_DEFAULT,
+    INLINE_THRESHOLD_MAX, InodeId, InodeMeta, LocationGeneration, LogicalLineageId,
+    LowerExtentRef, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, NodeKind, OVERLAY_LOWER_INO_BASE, OpenFlags,
+    OperationId, PACK_SEGMENT_SIZE_DEFAULT, PACK_SEGMENT_SIZE_MAX, PACK_SEGMENT_SIZE_MIN,
+    PhysicalLocation, PoolCapacityStats, PoolId, PoolReservesConfig, ROOT_INODE_ID, ReaddirCookie,
+    ReaddirPage, ReserveClass, SecurityDomainId, SessionId, SnapshotId, StorageTier, TxgId,
+    VolumeId, WorkspaceId,
 };

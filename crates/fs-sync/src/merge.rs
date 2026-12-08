@@ -1106,6 +1106,9 @@ impl MergeEngine {
                                 size: merged.len() as u64,
                                 exclusive_workspace_id: None,
                                 created_rev: 0,
+                                storage_tier: Default::default(),
+                                content_hash: None,
+                                security_domain: None,
                             })?;
                             meta.inline_data = None;
                             meta.extents = vec![ExtentEntry {
@@ -1285,6 +1288,9 @@ impl MergeEngine {
             size: data.len() as u64,
             exclusive_workspace_id: None,
             created_rev: 0,
+            storage_tier: Default::default(),
+            content_hash: None,
+            security_domain: None,
         })?;
         staged_blobs.push(bid);
         Ok(Some(bid))

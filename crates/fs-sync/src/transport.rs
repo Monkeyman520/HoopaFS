@@ -258,6 +258,9 @@ impl LocalPoolSyncTransport {
             size: data.len() as u64,
             exclusive_workspace_id: None,
             created_rev: 0,
+            storage_tier: Default::default(),
+            content_hash: None,
+            security_domain: None,
         })?;
         self.hash_index.write().insert(content_hash, bid);
         Ok(bid)

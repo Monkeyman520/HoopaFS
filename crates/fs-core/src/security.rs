@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::error::FsResult;
-use crate::types::{BranchId, CommitId, PoolId, SessionId, VolumeId, WorkspaceId};
+use crate::error::{FsError, FsResult};
+use crate::types::{
+    BranchId, CommitId, CompressionAlgorithm, PoolId, SecurityDomainId, SessionId, VolumeId,
+    WorkspaceId,
+};
 
 /// Supported AEAD cipher suites (`SEC-012`, `SEC-013`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -83,6 +86,161 @@ impl EncryptionPolicy {
     }
 }
 
+/// Independent segment/block compression policy (`IMG-011`, `ADR-0017`).
+/// When combined with `EncryptionPolicy`, callers MUST execute `Compress-then-Encrypt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompressionPolicy {
+    pub algorithm: CompressionAlgorithm,
+    pub zstd_level: i32,
+    pub min_compress_bytes: usize,
+    /// Skip storing compressed bytes if `(compressed * 100) >= (raw * incompressible_ratio_pct)`.
+    pub incompressible_ratio_pct: u8,
+}
+
+impl Default for CompressionPolicy {
+    fn default() -> Self {
+        Self {
+            algorithm: CompressionAlgorithm::None,
+            zstd_level: 3,
+            min_compress_bytes: 64,
+            incompressible_ratio_pct: 95,
+        }
+    }
+}
+
+impl CompressionPolicy {
+    pub fn lz4() -> Self {
+        Self {
+            algorithm: CompressionAlgorithm::Lz4,
+            ..Self::default()
+        }
+    }
+
+    pub fn zstd(level: i32) -> Self {
+        Self {
+            algorithm: CompressionAlgorithm::Zstd,
+            zstd_level: level,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.algorithm != CompressionAlgorithm::None
+    }
+
+    pub fn validate(&self) -> FsResult<()> {
+        if self.incompressible_ratio_pct == 0 || self.incompressible_ratio_pct > 100 {
+            return Err(FsError::InvalidArgument(format!(
+                "incompressible_ratio_pct {} must be in 1..=100",
+                self.incompressible_ratio_pct
+            )));
+        }
+        if self.algorithm == CompressionAlgorithm::Zstd && !(1..=22).contains(&self.zstd_level) {
+            return Err(FsError::InvalidArgument(format!(
+                "zstd_level {} must be in 1..=22",
+                self.zstd_level
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Same-security-domain optional BLAKE3 content deduplication policy (`ADR-0017`, `INV-022`).
+/// Strictly scoped to `(PoolId, SecurityDomainId)` and disabled by default under `FullEncryption`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DedupPolicy {
+    pub enabled: bool,
+    pub security_domain: SecurityDomainId,
+    /// Explicit opt-in required to allow dedup under `EncryptionScope::FullEncryption`
+    /// (must emit `AuditAction::DedupEncryptedOptIn` warning when enabled).
+    pub allow_under_full_encryption: bool,
+}
+
+impl Default for DedupPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            security_domain: SecurityDomainId(0),
+            allow_under_full_encryption: false,
+        }
+    }
+}
+
+impl DedupPolicy {
+    pub fn for_domain(security_domain: SecurityDomainId) -> Self {
+        Self {
+            enabled: true,
+            security_domain,
+            allow_under_full_encryption: false,
+        }
+    }
+
+    /// Returns whether dedup is active under `encryption` without failing validation
+    /// (defaulting to disabled under `FullEncryption` unless explicitly opted in).
+    pub fn is_effective(&self, encryption: &EncryptionPolicy) -> bool {
+        self.enabled
+            && self.security_domain != SecurityDomainId(0)
+            && (encryption.scope != EncryptionScope::FullEncryption
+                || self.allow_under_full_encryption)
+    }
+
+    /// Validates `DedupPolicy` against `EncryptionPolicy` (`INV-025`).
+    /// Returns `Ok(true)` if `DedupEncryptedOptIn` audit warning must be emitted.
+    pub fn validate(&self, encryption: &EncryptionPolicy) -> FsResult<bool> {
+        if !self.enabled {
+            return Ok(false);
+        }
+        if self.security_domain == SecurityDomainId(0) {
+            return Err(FsError::InvalidArgument(
+                "dedup security_domain must be non-zero when dedup is enabled".into(),
+            ));
+        }
+        if encryption.scope == EncryptionScope::FullEncryption {
+            if !self.allow_under_full_encryption {
+                return Err(FsError::CapabilityUnsupported(
+                    "same-domain deduplication is disabled by default under FullEncryption; set allow_under_full_encryption=true to opt in with audit warning".into(),
+                ));
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+/// Hot/Cold storage tiering policy (`TieredBlobStore`, `ADR-0017`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TieringPolicy {
+    pub hot_high_watermark_bytes: u64,
+    pub hot_low_watermark_bytes: u64,
+    pub cold_age_ns: u64,
+    pub cache_on_cold_read: bool,
+    pub max_cold_cache_bytes: usize,
+}
+
+impl Default for TieringPolicy {
+    fn default() -> Self {
+        Self {
+            hot_high_watermark_bytes: 64 * 1024 * 1024,
+            hot_low_watermark_bytes: 32 * 1024 * 1024,
+            cold_age_ns: 0,
+            cache_on_cold_read: true,
+            max_cold_cache_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+impl TieringPolicy {
+    pub fn validate(&self) -> FsResult<()> {
+        if self.hot_low_watermark_bytes > self.hot_high_watermark_bytes {
+            return Err(FsError::InvalidArgument(format!(
+                "hot_low_watermark_bytes ({}) exceeds hot_high_watermark_bytes ({})",
+                self.hot_low_watermark_bytes, self.hot_high_watermark_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
 pub type KeySlotId = u32;
 
 /// Credential kind bound to a `KeySlot` (`SEC-014`).
@@ -149,6 +307,8 @@ pub enum AuditAction {
     MountStart,
     MountStop,
     SandboxEnforce,
+    DedupEncryptedOptIn,
+    TierMigrate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
