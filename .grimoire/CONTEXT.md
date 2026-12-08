@@ -365,3 +365,58 @@
   - belongs to HoopaFS
   - references DualTrackQuota
   - references BranchEpoch
+
+### RemoteMetadataBackend
+- **Definition:** A Stage 7A `MetadataStore` client/server implementation in `fs-cluster` communicating over `ClusterTransport` (`axum`/HTTP+JSON and length-prefixed binary frames, plus a deterministic fault-injectable in-process transport) that enforces bounded `MutationPlan`, per-`Branch` `BranchLease`/`FencingToken` validation, linearizable reads (`ReadIndex` or leader lease), and durable `OperationId` `Unknown` outcome lookup (`INV-024`).
+- **Synonyms:** ST-014 Metadata, Stage 7A
+- **Relationships:**
+  - belongs to HoopaFS
+  - depends on BranchLease
+  - depends on MutationPlan
+  - references StoragePool
+  - communicates with StandaloneDaemon
+
+### BranchLease
+- **Definition:** A per-`Branch` write lease granting a monotonically increasing `FencingToken` tied to consensus term/index with TTL, renewal, and explicit revocation; validated server-side on every mutating metadata RPC and distributed blob commit, rejecting stale or expired writers with `StaleLease`/`ESTALE` and discarding dirty state (`INV-029`).
+- **Synonyms:** Lease, FencingToken
+- **Relationships:**
+  - belongs to Branch
+  - depends on RaftMetadataGroup
+  - references BranchEpoch
+
+### RaftMetadataGroup
+- **Definition:** A self-contained deterministic Sans-I/O Raft replication group (`PreVote`, leader election, `AppendEntries`, checkpoint-backed `InstallSnapshot`, `ReadIndex`/leader-lease linearizable reads, single-step membership change) replicating `Route D` `WalOp` transitions, bounded `OperationId` idempotency state, and `BranchLease` records per shard.
+- **Synonyms:** Raft HA, Route D Raft
+- **Relationships:**
+  - belongs to StoragePool
+  - references Volume
+  - communicates with RemoteMetadataBackend
+
+### ShardMap
+- **Definition:** A replicated versioned routing table mapping each `Volume` within a `StoragePool` (`1..N` shards, degrading to Pool-level sharding when `N = 1`) to its owning `RaftMetadataGroup` and `ShardEpoch`, enabling automatic client route refresh on `WrongShard`/`NotLeader` redirects while failing closed with `CrossShardNotSupported` (`EXDEV`) on cross-Volume atomic transactions (`INV-025`).
+- **Synonyms:** Volume Sharding, ShardEpoch
+- **Relationships:**
+  - belongs to StoragePool
+  - references Volume
+  - references RaftMetadataGroup
+
+### DistributedDataPlane
+- **Definition:** A Stage 7B dual-topology `BlobStore` layer (`ST-014` Data) comprising (a) `SharedObjectDataPlane` (wrapping `RemoteBlobStore` with a bounded per-node read cache and `FencingToken`-scoped staging paths) and (b) `QuorumChunkDataPlane` ($W$-of-$N$ quorum writes with `W > N/2`, BLAKE3 digest verification, shard-aware replica placement, and read failover/read-repair), paired with Fenced GC requiring a valid lease, `FencingToken`, and zero active `ReaderPin`s (`INV-003`, `INV-009`, `INV-022`, `INV-023`).
+- **Synonyms:** ST-014 Data, QuorumChunkDataPlane, SharedObjectDataPlane, FencedGc
+- **Relationships:**
+  - belongs to StoragePool
+  - depends on RemoteBlobStore
+  - depends on BranchLease
+  - references Blob
+
+### BidirectionalSyncEngine
+- **Definition:** A multi-device bidirectional synchronization engine in `fs-sync` (`SYN-009`, `SYN-010`, `VER-012`) performing `LogicalLineageId`/`Commit` DAG LCA divergence detection, fast-forward or clean 3-way auto-merging via pluggable merge drivers, configurable `ConflictPolicy` (`FailAndStage` default preserving `INV-015`/`INV-016`, `AutoMergeOrStage`, `OursWins`, `TheirsWins`, `DuplicateConflictCopy`), and a bounded `AutoSyncScheduler` (`SYN-011`) supporting `Interval` and `ChangeFeed`-triggered sync with debounce, backoff, rate caps, and `BranchLease` coordination.
+- **Synonyms:** SYN-009, SYN-010, SYN-011, VER-012, AutoSyncScheduler
+- **Relationships:**
+  - belongs to HoopaFS
+  - depends on SyncTransport
+  - depends on BranchLease
+  - references Commit
+  - references SyncAnchor
+  - references StagedMergeSession
+  - references ChangeFeed
