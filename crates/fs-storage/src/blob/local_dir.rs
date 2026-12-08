@@ -99,6 +99,7 @@ impl BlobStore for LocalDirBlobStore {
             supports_snapshots: true,
             supports_full_encryption: false,
             supports_keychain: false,
+            ..Default::default()
         }
     }
 

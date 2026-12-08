@@ -1,9 +1,15 @@
-use fs_core::{DurabilityDevice, FsError, FsResult, PoolReservesConfig, ReserveClass};
+use bytes::Bytes;
+use fs_core::{
+    BackendCapabilities, BlobId, BlobStore, DurabilityDevice, FsError, FsResult, OperationId,
+    PhysicalLocation, PoolCapacityStats, PoolReservesConfig, ReserveClass,
+};
 use parking_lot::Mutex;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FaultProfile {
@@ -345,5 +351,192 @@ impl DurabilityDevice for FaultInjectingDevice {
         g.durable_files.remove(&file_id);
         g.staged_writes.retain(|w| w.file_id != file_id);
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteFaultProfile {
+    pub seed: u64,
+    pub latency_ms_min: u64,
+    pub latency_ms_max: u64,
+    pub transient_fail_prob: f64,
+    pub unknown_outcome_prob: f64,
+}
+
+impl Default for RemoteFaultProfile {
+    fn default() -> Self {
+        Self {
+            seed: 20261208,
+            latency_ms_min: 10,
+            latency_ms_max: 25,
+            transient_fail_prob: 0.0,
+            unknown_outcome_prob: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemoteFaultReceipt {
+    pub latency_injections: u64,
+    pub transient_failures: u64,
+    pub unknown_outcomes: u64,
+    pub idempotent_hits: u64,
+}
+
+struct RemoteFaultState {
+    profile: RemoteFaultProfile,
+    rng: ChaCha8Rng,
+    receipt: RemoteFaultReceipt,
+    op_log: HashMap<OperationId, PhysicalLocation>,
+}
+
+/// Remote-like fault injection wrapper for `OpenDalBlobStore` / any `BlobStore` (`INV-024`, `Group H`).
+/// Simulates 10–100 ms network latency, transient failures, and `UnknownOutcome` after write.
+pub struct FaultInjectionRemoteWrapper<B: BlobStore> {
+    inner: Arc<B>,
+    state: Mutex<RemoteFaultState>,
+}
+
+impl<B: BlobStore> FaultInjectionRemoteWrapper<B> {
+    pub fn new(inner: Arc<B>, profile: RemoteFaultProfile) -> Self {
+        let rng = ChaCha8Rng::seed_from_u64(profile.seed);
+        Self {
+            inner,
+            state: Mutex::new(RemoteFaultState {
+                profile,
+                rng,
+                receipt: RemoteFaultReceipt::default(),
+                op_log: HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn update_profile(&self, profile: RemoteFaultProfile) {
+        self.state.lock().profile = profile;
+    }
+
+    pub fn receipt(&self) -> RemoteFaultReceipt {
+        self.state.lock().receipt.clone()
+    }
+
+    fn inject_latency_and_transient(&self) -> FsResult<()> {
+        let (delay_ms, fail) = {
+            let mut g = self.state.lock();
+            let lo = g.profile.latency_ms_min;
+            let hi = g.profile.latency_ms_max.max(lo);
+            let delay = if hi > 0 {
+                g.rng.gen_range(lo..=hi)
+            } else {
+                0
+            };
+            if delay > 0 {
+                g.receipt.latency_injections += 1;
+            }
+            let p = g.profile.transient_fail_prob.clamp(0.0, 1.0);
+            let fail = p > 0.0 && g.rng.gen_bool(p);
+            if fail {
+                g.receipt.transient_failures += 1;
+            }
+            (delay, fail)
+        };
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        if fail {
+            return Err(FsError::Io("injected remote transient network error".into()));
+        }
+        Ok(())
+    }
+
+    /// Writes a blob under `OperationId`, optionally returning `FsError::UnknownOutcome(op_id)` AFTER
+    /// the remote write succeeded so caller retry queries status idempotently (`INV-024`).
+    pub fn write_blob_with_op(
+        &self,
+        op_id: OperationId,
+        blob_id: BlobId,
+        data: &[u8],
+        reserve: ReserveClass,
+    ) -> FsResult<PhysicalLocation> {
+        self.inject_latency_and_transient()?;
+        if let Some(loc) = self.query_operation_status(op_id)? {
+            self.state.lock().receipt.idempotent_hits += 1;
+            return Ok(loc);
+        }
+        let loc = self.inner.write_blob(blob_id, data, reserve)?;
+        let trigger_unknown = {
+            let mut g = self.state.lock();
+            g.op_log.insert(op_id, loc.clone());
+            let p = g.profile.unknown_outcome_prob.clamp(0.0, 1.0);
+            if p > 0.0 && g.rng.gen_bool(p) {
+                g.receipt.unknown_outcomes += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if trigger_unknown {
+            return Err(FsError::UnknownOutcome(op_id));
+        }
+        Ok(loc)
+    }
+}
+
+impl<B: BlobStore> BlobStore for FaultInjectionRemoteWrapper<B> {
+    fn capabilities(&self) -> BackendCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn allocate_blob_id(&self) -> BlobId {
+        self.inner.allocate_blob_id()
+    }
+
+    fn write_blob(
+        &self,
+        blob_id: BlobId,
+        data: &[u8],
+        reserve: ReserveClass,
+    ) -> FsResult<PhysicalLocation> {
+        self.inject_latency_and_transient()?;
+        self.inner.write_blob(blob_id, data, reserve)
+    }
+
+    fn sync_staged(&self) -> FsResult<()> {
+        self.inject_latency_and_transient()?;
+        self.inner.sync_staged()
+    }
+
+    fn read_blob(&self, location: &PhysicalLocation) -> FsResult<Bytes> {
+        self.inject_latency_and_transient()?;
+        self.inner.read_blob(location)
+    }
+
+    fn read_blob_range(
+        &self,
+        location: &PhysicalLocation,
+        offset: u64,
+        len: usize,
+    ) -> FsResult<Bytes> {
+        self.inject_latency_and_transient()?;
+        self.inner.read_blob_range(location, offset, len)
+    }
+
+    fn verify_blob(&self, location: &PhysicalLocation) -> FsResult<()> {
+        self.inject_latency_and_transient()?;
+        self.inner.verify_blob(location)
+    }
+
+    fn delete_blob(&self, location: &PhysicalLocation) -> FsResult<()> {
+        self.inner.delete_blob(location)
+    }
+
+    fn capacity_stats(&self) -> PoolCapacityStats {
+        self.inner.capacity_stats()
+    }
+
+    fn query_operation_status(&self, op_id: OperationId) -> FsResult<Option<PhysicalLocation>> {
+        if let Some(loc) = self.state.lock().op_log.get(&op_id).cloned() {
+            return Ok(Some(loc));
+        }
+        self.inner.query_operation_status(op_id)
     }
 }

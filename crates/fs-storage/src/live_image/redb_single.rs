@@ -1409,6 +1409,7 @@ impl MetadataStore for RedbSingleFileStore {
             supports_snapshots: true,
             supports_full_encryption: self.encrypted,
             supports_keychain: self.supports_keychain,
+            ..Default::default()
         }
     }
 
@@ -1996,6 +1997,7 @@ impl BlobStore for RedbSingleFileStore {
             supports_snapshots: true,
             supports_full_encryption: self.encrypted,
             supports_keychain: self.supports_keychain,
+            ..Default::default()
         }
     }
 

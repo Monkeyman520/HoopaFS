@@ -18,6 +18,14 @@ crc32fast.workspace = true
 redb.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
+tokio.workspace = true
+axum.workspace = true
+opendal.workspace = true
+lz4_flex.workspace = true
+zstd.workspace = true
+zip.workspace = true
+tar.workspace = true
+flate2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

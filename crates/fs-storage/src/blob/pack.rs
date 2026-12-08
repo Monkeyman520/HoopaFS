@@ -365,6 +365,7 @@ impl BlobStore for PackSegmentStore {
             supports_snapshots: true,
             supports_full_encryption: false,
             supports_keychain: false,
+            ..Default::default()
         }
     }
 

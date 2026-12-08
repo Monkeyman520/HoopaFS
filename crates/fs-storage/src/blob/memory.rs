@@ -43,6 +43,7 @@ impl BlobStore for MemoryBlobStore {
             supports_snapshots: true,
             supports_full_encryption: false,
             supports_keychain: false,
+            ..Default::default()
         }
     }
 
