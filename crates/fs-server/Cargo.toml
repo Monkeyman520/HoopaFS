@@ -15,6 +15,7 @@ fs-platform.workspace = true
 fs-image.workspace = true
 fs-crypto.workspace = true
 fs-sync.workspace = true
+fs-cluster.workspace = true
 tokio.workspace = true
 axum.workspace = true
 tower.workspace = true

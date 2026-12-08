@@ -29,6 +29,11 @@ impl IntoResponse for ApiError {
             | FsError::MergeConflict(_)
             | FsError::SyncDiverged(_) => (StatusCode::CONFLICT, "ECONFLICT"),
             FsError::StaleEpoch => (StatusCode::GONE, "ESTALE"),
+            FsError::StaleLease { .. } => (StatusCode::GONE, "EFENCED"),
+            FsError::NotLeader { .. } => (StatusCode::SERVICE_UNAVAILABLE, "ENOTLEADER"),
+            FsError::WrongShard { .. } => (StatusCode::MISDIRECTED_REQUEST, "EWRONGSHARD"),
+            FsError::CrossShardNotSupported(_) => (StatusCode::CONFLICT, "EXDEV"),
+            FsError::QuorumUnavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "EQUORUM"),
             FsError::ResyncRequired => (StatusCode::GONE, "ERESYNC"),
             FsError::QuotaExceeded(_) => (StatusCode::TOO_MANY_REQUESTS, "EDQUOT"),
             FsError::RateLimited(_) => (StatusCode::TOO_MANY_REQUESTS, "EAGAIN"),

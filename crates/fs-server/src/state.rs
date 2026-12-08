@@ -2,6 +2,12 @@ use fs_core::{AuditSink, HoopaCore, RegisteredBufferConfig, RegisteredBufferPool
 use fs_crypto::MemoryAuditSink;
 use fs_platform::{DesktopMountManager, probe_fuse_passthrough};
 use fs_sync::{InMemorySyncCheckpointStore, MergeDriverRegistry, MergeEngine};
+use fs_cluster::{
+    ChunkNodeStore, ClusterPoolHandle, FencedGc, LeaseManager, ShardNodeMux, ShardedMetadataRouter,
+};
+use fs_core::NodeId;
+use fs_sync::AutoSyncScheduler;
+use parking_lot::Mutex;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -43,6 +49,33 @@ pub struct DaemonState {
     pub merge_drivers: Arc<MergeDriverRegistry>,
     pub sync_checkpoints: Arc<InMemorySyncCheckpointStore>,
     pub registered_io_pool: Arc<RegisteredBufferPool>,
+    pub cluster: Option<Arc<ClusterServerRuntime>>,
+}
+
+/// Optional Stage 7 cluster runtime attached only when `fs-server` starts in cluster mode;
+/// `None` in Standalone mode so Standalone imposes zero Raft/network overhead (`T0007`).
+pub struct ClusterServerRuntime {
+    pub node_id: NodeId,
+    pub mux: Arc<ShardNodeMux>,
+    pub router: Arc<ShardedMetadataRouter>,
+    pub leases: Arc<LeaseManager>,
+    pub chunk_store: Option<Arc<ChunkNodeStore>>,
+    pub fenced_gc: Option<Arc<FencedGc>>,
+    pub auto_sync: Mutex<Option<Arc<AutoSyncScheduler>>>,
+}
+
+impl ClusterServerRuntime {
+    pub fn from_handle(node_id: NodeId, handle: &ClusterPoolHandle) -> Arc<Self> {
+        Arc::new(Self {
+            node_id,
+            mux: Arc::clone(&handle.mux),
+            router: Arc::clone(&handle.router),
+            leases: Arc::clone(&handle.leases),
+            chunk_store: handle.chunk_store.clone(),
+            fenced_gc: Some(Arc::clone(&handle.fenced_gc)),
+            auto_sync: Mutex::new(None),
+        })
+    }
 }
 
 impl DaemonState {
@@ -55,6 +88,24 @@ impl DaemonState {
         core: Arc<HoopaCore>,
         cfg: &ServerConfig,
         audit: Arc<dyn AuditSink>,
+    ) -> Arc<Self> {
+        Self::build_state(core, cfg, audit, None)
+    }
+
+    pub fn new_with_cluster(
+        core: Arc<HoopaCore>,
+        cfg: &ServerConfig,
+        cluster: Arc<ClusterServerRuntime>,
+    ) -> Arc<Self> {
+        let audit: Arc<dyn AuditSink> = Arc::new(MemoryAuditSink::new(DEFAULT_AUDIT_RING_CAPACITY));
+        Self::build_state(core, cfg, audit, Some(cluster))
+    }
+
+    fn build_state(
+        core: Arc<HoopaCore>,
+        cfg: &ServerConfig,
+        audit: Arc<dyn AuditSink>,
+        cluster: Option<Arc<ClusterServerRuntime>>,
     ) -> Arc<Self> {
         let dispatcher = Arc::new(BlockingDispatcher::new(cfg.max_blocking_ops));
         let workspaces = Arc::new(WorkspaceRegistry::new(core.clone()));
@@ -78,6 +129,7 @@ impl DaemonState {
             merge_drivers,
             sync_checkpoints,
             registered_io_pool,
+            cluster,
         })
     }
 

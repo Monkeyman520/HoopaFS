@@ -1,3 +1,4 @@
+pub mod cluster_plane;
 pub mod control_plane;
 pub mod data_plane;
 pub mod middleware;
@@ -99,6 +100,20 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             "/v1/sync/checkpoints/{id}",
             get(sync_plane::sync_get_checkpoint).put(sync_plane::sync_put_checkpoint),
         )
+        // Stage 7 internal cluster RPCs + control/lease/shard/GC + bidirectional/auto sync
+        .route("/internal/cluster/rpc", post(cluster_plane::internal_rpc))
+        .route("/internal/cluster/frame", post(cluster_plane::internal_frame))
+        .route("/v1/cluster/status", get(cluster_plane::cluster_status))
+        .route("/v1/cluster/shards", get(cluster_plane::get_shards))
+        .route("/v1/cluster/shards/assign", post(cluster_plane::assign_shard))
+        .route("/v1/cluster/leases/acquire", post(cluster_plane::acquire_lease))
+        .route("/v1/cluster/leases/renew", post(cluster_plane::renew_lease))
+        .route("/v1/cluster/leases/revoke", post(cluster_plane::revoke_lease))
+        .route("/v1/cluster/gc/collect", post(cluster_plane::gc_collect))
+        .route("/v1/sync/bidirectional", post(cluster_plane::sync_bidirectional))
+        .route("/v1/sync/auto/status", get(cluster_plane::auto_sync_status))
+        .route("/v1/sync/auto/configure", post(cluster_plane::auto_sync_configure))
+        .route("/v1/sync/auto/trigger", post(cluster_plane::auto_sync_trigger))
         // Unified Streamable HTTP MCP endpoint (CapabilityToken Bearer auth)
         .route("/mcp", post(mcp_http_handler).get(mcp_sse_handler))
         // Control plane (Admin Bearer auth)

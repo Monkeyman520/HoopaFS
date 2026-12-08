@@ -1,8 +1,11 @@
 use fs_core::{
+    ConflictPolicy, FencingToken, LeaseId, NodeId,
     BatchOp, BranchId, CapabilitySet, ChangeFeedFilter, ChangeSummary, CheckpointId, CommitId,
     FsError, FsResult, MergeSessionId, OverlayCopyUpMode, PortabilityProfile, QuotaConfig,
     RequiredCap, VolumeId, Workspace, XattrSetFlags, now_unix_ns,
 };
+use fs_cluster::{ClusterHandler, ClusterRpcRequest, ClusterRpcResponse};
+use fs_sync::{BidirectionalSyncEngine, BidirectionalSyncOptions, LocalPoolSyncTransport};
 use fs_sync::{ConflictResolution, compute_commit_diff};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -10,6 +13,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::auth::TokenPrincipal;
+use crate::http::cluster_plane::parse_conflict_policy_str;
+use crate::sync_client::HttpSyncTransport;
 use crate::mcp::protocol::{McpToolDef, McpToolResult};
 use crate::state::DaemonState;
 use crate::workspace_registry::{CreateOverlayWorkspaceReq, OverlayLowerSpec};
@@ -136,6 +141,24 @@ pub fn list_tools() -> Vec<McpToolDef> {
         tool("stage6_attach_lower", "Mount a read-only ZIP, TAR, ExternalMount, or remote .pfs overlay workspace (VersionAdmin)", json!({
             "type": "object", "properties": { "lower": { "type": "object" }, "read_only": { "type": "boolean" } }, "required": ["lower"]
         })),
+        tool("cluster_status", "Inspect Stage 7 cluster node, shard map, fencing token, and AutoSync status", json!({
+            "type": "object", "properties": {}
+        })),
+        tool("cluster_shards", "Fetch current replicated Stage 7 ShardMapSnapshot", json!({
+            "type": "object", "properties": {}
+        })),
+        tool("cluster_lease_acquire", "Acquire a fenced per-Branch write lease (VersionAdmin, INV-029)", json!({
+            "type": "object", "properties": { "branch_id": { "type": "integer" }, "holder_node_id": { "type": "integer" }, "ttl_ms": { "type": "integer" } }
+        })),
+        tool("cluster_lease_revoke", "Revoke a fenced per-Branch write lease (VersionAdmin, INV-029)", json!({
+            "type": "object", "properties": { "branch_id": { "type": "integer" }, "lease_id": { "type": "integer" }, "fencing_token": { "type": "integer" } }, "required": ["lease_id", "fencing_token"]
+        })),
+        tool("sync_bidirectional", "Synchronize local and remote branches bidirectionally with LCA 3-way merge (VersionAdmin)", json!({
+            "type": "object", "properties": { "remote_branch": { "type": "integer" }, "remote_url": { "type": "string" }, "remote_bearer": { "type": "string" }, "conflict_policy": { "type": "string" }, "device_id": { "type": "string" } }, "required": ["remote_branch"]
+        })),
+        tool("auto_sync_status", "Inspect Stage 7 AutoSyncScheduler policy and telemetry", json!({
+            "type": "object", "properties": {}
+        })),
     ]
 }
 
@@ -228,6 +251,11 @@ pub async fn call_tool(
 fn format_fs_error(e: &FsError) -> String {
     match e {
         FsError::StaleEpoch => "ESTALE: branch epoch changed after rollback".to_string(),
+        FsError::StaleLease { .. } => format!("EFENCED: {}", e),
+        FsError::NotLeader { .. } => format!("ENOTLEADER: {}", e),
+        FsError::WrongShard { .. } => format!("EWRONGSHARD: {}", e),
+        FsError::CrossShardNotSupported(m) => format!("EXDEV: {}", m),
+        FsError::QuorumUnavailable(m) => format!("EQUORUM: {}", m),
         FsError::NamespaceEscape(m) => format!("EACCES_ESCAPE: {}", m),
         FsError::PermissionDenied(m) => format!("EACCES: {}", m),
         FsError::QuotaExceeded(m) => format!("EDQUOT: {}", m),
@@ -712,6 +740,141 @@ fn execute_tool_sync(
                 "lower_origin": created.lower_origin,
                 "read_only": read_only,
             }))
+        }
+        "cluster_status" => {
+            if let Some(ref cluster) = state.cluster {
+                let map = cluster.router.cached_shard_map();
+                let auto_stats = cluster.auto_sync.lock().as_ref().map(|s| s.stats());
+                Ok(json!({
+                    "cluster_enabled": true,
+                    "node_id": cluster.node_id.0,
+                    "max_fencing_token": cluster.leases.current_max_token().0,
+                    "shard_map": map,
+                    "auto_sync": auto_stats,
+                }))
+            } else {
+                Ok(json!({ "cluster_enabled": false, "mode": "standalone" }))
+            }
+        }
+        "cluster_shards" => {
+            let cluster = state.cluster.as_ref().ok_or(FsError::NotSupported)?;
+            let map = cluster.router.refresh_shard_map()?;
+            serde_json::to_value(map).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "cluster_lease_acquire" => {
+            state
+                .core
+                .caps()
+                .check(ws.id, sess.id, &ws.capabilities, RequiredCap::VersionAdmin)?;
+            let cluster = state.cluster.as_ref().ok_or(FsError::NotSupported)?;
+            let bid = args
+                .get("branch_id")
+                .and_then(|v| v.as_u64())
+                .map(BranchId)
+                .unwrap_or(ws.branch_id);
+            let holder = args
+                .get("holder_node_id")
+                .and_then(|v| v.as_u64())
+                .map(NodeId)
+                .unwrap_or(cluster.node_id);
+            let ttl_ms = args.get("ttl_ms").and_then(|v| v.as_u64()).unwrap_or(5_000);
+            match cluster.mux.handle_rpc(
+                holder,
+                ClusterRpcRequest::LeaseAcquire {
+                    shard_id: None,
+                    branch_id: bid,
+                    holder,
+                    ttl_ms,
+                    now_ns: now,
+                },
+            )? {
+                ClusterRpcResponse::Lease(grant) => {
+                    serde_json::to_value(grant).map_err(|e| FsError::Io(e.to_string()))
+                }
+                _ => Err(FsError::Io("unexpected lease acquire response".into())),
+            }
+        }
+        "cluster_lease_revoke" => {
+            state
+                .core
+                .caps()
+                .check(ws.id, sess.id, &ws.capabilities, RequiredCap::VersionAdmin)?;
+            let cluster = state.cluster.as_ref().ok_or(FsError::NotSupported)?;
+            let bid = args
+                .get("branch_id")
+                .and_then(|v| v.as_u64())
+                .map(BranchId)
+                .unwrap_or(ws.branch_id);
+            let lid = args
+                .get("lease_id")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing lease_id".into()))?;
+            let tok = args
+                .get("fencing_token")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing fencing_token".into()))?;
+            let _ = cluster.mux.handle_rpc(
+                cluster.node_id,
+                ClusterRpcRequest::LeaseRevoke {
+                    shard_id: None,
+                    branch_id: bid,
+                    lease_id: LeaseId(lid),
+                    fencing_token: FencingToken(tok),
+                },
+            )?;
+            Ok(json!({ "revoked": true, "lease_id": lid }))
+        }
+        "sync_bidirectional" => {
+            state
+                .core
+                .caps()
+                .check(ws.id, sess.id, &ws.capabilities, RequiredCap::VersionAdmin)?;
+            let remote_branch = args
+                .get("remote_branch")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing remote_branch".into()))?;
+            let policy = match args.get("conflict_policy").and_then(|v| v.as_str()) {
+                Some(s) => parse_conflict_policy_str(s)?,
+                None => ConflictPolicy::FailAndStage,
+            };
+            let mut opts = BidirectionalSyncOptions::default();
+            opts.conflict_policy = policy;
+            if let Some(dev) = args.get("device_id").and_then(|v| v.as_str()) {
+                opts.device_id = dev.to_string();
+            }
+            let engine = BidirectionalSyncEngine::new(
+                state.core.meta().clone(),
+                state.core.blob().clone(),
+            )
+            .with_audit_sink(state.audit.clone());
+            let outcome = if let Some(url) = args.get("remote_url").and_then(|v| v.as_str()) {
+                let bearer = args
+                    .get("remote_bearer")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let tr = HttpSyncTransport::new(url, bearer)?;
+                engine.sync_bidirectional(ws.branch_id, &tr, BranchId(remote_branch), opts, now)?
+            } else {
+                let tr = LocalPoolSyncTransport::new(
+                    state.core.meta().clone(),
+                    state.core.blob().clone(),
+                );
+                engine.sync_bidirectional(ws.branch_id, &tr, BranchId(remote_branch), opts, now)?
+            };
+            serde_json::to_value(outcome).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "auto_sync_status" => {
+            if let Some(ref cluster) = state.cluster {
+                let g = cluster.auto_sync.lock();
+                if let Some(sched) = g.as_ref() {
+                    return Ok(json!({
+                        "configured": true,
+                        "policy": sched.policy(),
+                        "stats": sched.stats(),
+                    }));
+                }
+            }
+            Ok(json!({ "configured": false }))
         }
         other => Err(FsError::InvalidArgument(format!("unknown MCP tool '{}'", other))),
     }
