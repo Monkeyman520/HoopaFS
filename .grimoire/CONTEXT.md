@@ -294,3 +294,74 @@
   - belongs to HoopaFS
   - depends on Workspace
   - communicates with StandaloneDaemon
+
+### RemoteBlobStore
+- **Definition:** An object-storage `BlobStore` adapter in `fs-storage` backed by `Apache OpenDAL` (`s3`, `fs`, `memory`, `http`) behind a bounded internal async runtime bridge, supporting Stage B (`Standalone + Remote Blob + Cache`) immutable object persistence, range reads, and `OperationId` idempotent status queries on `Unknown` commit outcomes (`ST-009`, `ST-010`, `INV-024`) while keeping `fs-core` isolated from `OpenDAL` and `Tokio`.
+- **Synonyms:** OpenDalBlobStore, ST-009, ST-010
+- **Relationships:**
+  - belongs to StoragePool
+  - references Blob
+
+### TieredBlobStore
+- **Definition:** A hot/cold storage tiering `BlobStore` wrapper in `fs-storage` combining a local hot `PackSegmentStore` and a cold `RemoteBlobStore`, performing watermark/access-driven demotion and bounded read-through caching/promotion with safe physical relocation under `LocationGeneration` and `ReaderPin` protection (`INV-022`, `INV-023`).
+- **Synonyms:** HotColdTiering
+- **Relationships:**
+  - belongs to StoragePool
+  - depends on RemoteBlobStore
+  - references Blob
+
+### CompressionCodec
+- **Definition:** An independent segment and block compression layer (`LZ4` / `Zstd`) applied per blob/segment in `fs-storage` and per `64 KiB` block in `PortableImage` (`IMG-011`, `FEATURE_P1_COMPRESSED`), featuring an automatic incompressible-data skip heuristic and strict `Compress-then-Encrypt` ordering when combined with `EncryptionPolicy`.
+- **Synonyms:** SegmentCompression, IMG-011
+- **Relationships:**
+  - belongs to HoopaFS
+  - references Blob
+  - references PortableImage
+  - references EncryptionPolicy
+
+### SecurityDomainDedup
+- **Definition:** An optional BLAKE3 content-hash deduplication index strictly scoped to `(PoolId, SecurityDomainId)` within a single `StoragePool`, decoupling `BlobId` from content identity (`ADR-018`), forbidding cross-tenant dedup and `Retired -> Reclaimable` resurrection (`INV-022`), and disabled by default under `FullEncryption` unless explicitly opted in with a structured `AuditEvent` side-channel warning.
+- **Synonyms:** SameDomainDedup
+- **Relationships:**
+  - belongs to StoragePool
+  - references Blob
+  - references EncryptionPolicy
+  - communicates with AuditEvent
+
+### ArchiveFrozenLower
+- **Definition:** A read-only `FrozenLower` source (`ST-008`) in `fs-storage` exposing `.zip` (`Stored`/`Deflate`) and `.tar` (`.tar`, `.tar.gz`, `.tar.zst`) archives directly through the `FrozenLower` trait so they mount read-only or compose under `FrozenLowerOverlay`.
+- **Synonyms:** ZipFrozenLower, TarFrozenLower, ST-008
+- **Relationships:**
+  - belongs to HoopaFS
+  - references FrozenLowerOverlay
+
+### ExternalNetworkBackend
+- **Definition:** An external network-filesystem adapter (`ST-012`) in `fs-storage` / `fs-platform` comprising a pure-Rust `NfsV3Client` (reusing `fs-platform` XDR/RPC definitions for `BlobStore` and `FrozenLower`) and an OS-mounted NFS/SMB bridge (`ExternalMountBackend` for UNC shares and `mount -t nfs|cifs`) with upfront capability probing and conservative durability reporting (`INV-025`).
+- **Synonyms:** NfsV3Client, ExternalMountBackend, ST-012
+- **Relationships:**
+  - belongs to HoopaFS
+  - references StoragePool
+  - references FrozenLowerOverlay
+
+### PfsByteSource
+- **Definition:** A random-access byte source abstraction in `fs-image` (`LocalFileSource`, `HttpRangeSource`, `OpenDalRangeSource`) enabling on-demand `64 KiB` Range Read lazy mounting (`IMG-014`, `IMG-017`) with $O(\log N)$ BLAKE3 Merkle verification (`INV-026`, `INV-031`), bounded memory LRU, and optional verified-block local disk caching.
+- **Synonyms:** RemoteImageRangeSource, IMG-014, IMG-017
+- **Relationships:**
+  - belongs to PortableImage
+  - references RemoteBlobStore
+
+### FusePassthrough
+- **Definition:** A Linux 6.9+ kernel `FUSE_PASSTHROUGH` read-only direct-I/O path in `fs-platform` allowing eligible contiguous, uncompressed, unencrypted immutable backing file descriptors to bypass user-space read copies after upfront kernel probing (`Opportunistic` fallback vs `Required` `CapabilityUnsupported` per `INV-025`), open-time authorization/quota checks (`INV-021`), and `BranchEpoch` rollback invalidation (`INV-029`).
+- **Synonyms:** FUSE_PASSTHROUGH
+- **Relationships:**
+  - belongs to HoopaFS
+  - references BranchEpoch
+  - communicates with StandaloneDaemon
+
+### RegisteredBufferPool
+- **Definition:** A cross-platform pre-registered aligned buffer pool and bounded batched `IoSubmissionRing` (`IO-003`) integrated with `HandleFastPath`, preserving authorization, `DualTrackQuota`, `BranchEpoch`, dirty state (`INV-021`), and `ReaderPin`, with Linux `io_uring` reserved strictly as an optional profiling-gated seam.
+- **Synonyms:** IoSubmissionRing, IO-003
+- **Relationships:**
+  - belongs to HoopaFS
+  - references DualTrackQuota
+  - references BranchEpoch
