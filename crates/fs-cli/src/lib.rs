@@ -1,16 +1,20 @@
+mod stage5;
+
 use fs_core::{
-    BatchOp, BranchId, CapabilitySet, CommitId, DurabilityMode, FilesystemProfile,
-    FilesystemProvider, FrozenLower, FsError, FsResult, HoopaCore, INLINE_THRESHOLD_DEFAULT,
-    LayoutConfig, NodeKind, PACK_SEGMENT_SIZE_DEFAULT, PoolId, PoolReservesConfig,
-    PortabilityProfile, QuotaConfig, ROOT_INODE_ID, Session, SessionId, SnapshotId,
-    ThrottleConfig, ThrottleMode, VolumeId, Workspace, WorkspaceId, XattrSetFlags, now_unix_ns,
+    BatchOp, BranchId, CapabilitySet, CommitId, DurabilityMode, EncryptionPolicy, EncryptionScope,
+    FilesystemProfile, FilesystemProvider, FrozenLower, FsError, FsResult, HoopaCore,
+    INLINE_THRESHOLD_DEFAULT, KdfParams, LayoutConfig, NodeKind, PACK_SEGMENT_SIZE_DEFAULT,
+    PoolId, PoolReservesConfig, PortabilityProfile, QuotaConfig, ROOT_INODE_ID, Session,
+    SessionId, SnapshotId, ThrottleConfig, ThrottleMode, VolumeId, Workspace, WorkspaceId,
+    XattrSetFlags, now_unix_ns,
 };
 use fs_platform::{ContainmentPolicy, PassthroughConfig, PassthroughProvider};
 use fs_image::{
     BackupLayoutKind, ExportOptions, ImageViewSelector, PortableImageLower, RestoreOptions,
     create_native_backup_overwrite, export_branch, export_directory, export_pool,
-    export_snapshot, export_volume, export_workspace, inspect_image, restore_native_backup,
-    restore_to_directory, restore_to_pool, verify_image, verify_native_backup,
+    export_snapshot, export_volume, export_workspace, inspect_image, inspect_image_with_keys,
+    restore_native_backup, restore_to_directory, restore_to_pool, rotate_pfs_key_slots,
+    verify_image, verify_image_with_keys, verify_native_backup,
 };
 use fs_storage::{MetadataBackendKind, PoolOpenOptions, StorageBackendKind, open_pool};
 use serde_json::{Value, json};
@@ -30,6 +34,10 @@ pub struct CliGlobalOpts {
     pub throttle_bps: Option<u64>,
     pub throttle_mode: String,
     pub throttle_deadline_ms: u64,
+    pub passphrase: Option<String>,
+    pub cipher: String,
+    pub audit_log: Option<PathBuf>,
+    pub kdf_fast: bool,
 }
 
 impl Default for CliGlobalOpts {
@@ -47,6 +55,10 @@ impl Default for CliGlobalOpts {
             throttle_bps: None,
             throttle_mode: "reject".into(),
             throttle_deadline_ms: 100,
+            passphrase: None,
+            cipher: "xchacha20".into(),
+            audit_log: None,
+            kdf_fast: false,
         }
     }
 }
@@ -57,6 +69,7 @@ fn parse_profile(s: &str) -> FsResult<(FilesystemProfile, DurabilityMode)> {
         "portable" => Ok((FilesystemProfile::PortableWorkspace, DurabilityMode::Durable)),
         "durable" => Ok((FilesystemProfile::DurableStorage, DurabilityMode::Durable)),
         "high-throughput" => Ok((FilesystemProfile::HighThroughputData, DurabilityMode::Writeback)),
+        "secure" => Ok((FilesystemProfile::SecureWorkspace, DurabilityMode::Durable)),
         _ => Err(FsError::InvalidArgument(format!("unknown profile {:?}", s))),
     }
 }
@@ -261,6 +274,31 @@ pub fn run_cli_args(args: &[String]) -> Result<String, (i32, String)> {
                     .parse::<u64>()
                     .map_err(|_| (2, format!("invalid --throttle-deadline-ms {:?}", v)))?;
             }
+            "--passphrase" if pos.is_empty() => {
+                i += 1;
+                opts.passphrase = Some(
+                    args.get(i)
+                        .ok_or((2, "missing --passphrase value".into()))?
+                        .clone(),
+                );
+            }
+            "--cipher" if pos.is_empty() => {
+                i += 1;
+                opts.cipher = args
+                    .get(i)
+                    .ok_or((2, "missing --cipher value".into()))?
+                    .clone();
+            }
+            "--audit-log" => {
+                i += 1;
+                opts.audit_log = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or((2, "missing --audit-log value".into()))?,
+                ));
+            }
+            "--kdf-fast" if pos.is_empty() => {
+                opts.kdf_fast = true;
+            }
             "--help" | "-h" => {
                 return Ok(HELP_TEXT.to_string());
             }
@@ -309,10 +347,21 @@ fn execute_command(opts: &CliGlobalOpts, pos: &[String]) -> FsResult<String> {
         Some("image") => return execute_image_command(opts, &pos[1..]),
         Some("backup") => return execute_backup_command(opts, &pos[1..]),
         Some("passthrough") => return execute_passthrough_command(opts, &pos[1..]),
+        Some("audit") => return stage5::execute_audit_command(opts, &pos[1..]),
+        Some("sandbox") => return stage5::execute_sandbox_command(opts, &pos[1..]),
         _ => {}
     }
-    let core = open_cli_core(opts)?;
+    let shared_audit = stage5::open_audit_sink(opts)?;
+    let core = stage5::open_cli_core_with_crypto_and_audit(opts, shared_audit.clone())?;
     let now = now_unix_ns();
+
+    match pos.first().map(|s| s.as_str()) {
+        Some("diff") => return stage5::execute_diff_command(&core, opts, &pos[1..]),
+        Some("merge") => return stage5::execute_merge_command(&core, opts, &pos[1..], shared_audit),
+        Some("sync") => return stage5::execute_sync_command(&core, opts, &pos[1..], shared_audit),
+        Some("mount") => return stage5::execute_mount_command(&core, opts, &pos[1..], shared_audit),
+        _ => {}
+    }
 
     match pos.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice() {
         ["pool", "init"] => {
@@ -416,6 +465,20 @@ fn execute_command(opts: &CliGlobalOpts, pos: &[String]) -> FsResult<String> {
                 opts.json,
                 json!({ "branch": b }),
                 format!("rolled back branch {} to commit {} (new epoch={})", b.name, cid, b.epoch.0),
+            ))
+        }
+        ["branch", "commit", msg] => {
+            let (ws, _) = resolve_branch_and_ctx(&core, opts)?;
+            let node = core.ver().publish_commit(
+                ws.branch_id,
+                Some(msg.to_string()),
+                fs_core::ChangeSummary::default(),
+                now,
+            )?;
+            Ok(format_output(
+                opts.json,
+                json!({ "commit": node }),
+                format!("committed {} on branch {}", node.id.0, ws.branch_id.0),
             ))
         }
         ["snap", "create", name] => {
@@ -795,6 +858,10 @@ fn execute_image_command(opts: &CliGlobalOpts, args: &[String]) -> FsResult<Stri
             let mut src_dir: Option<PathBuf> = None;
             let mut portability = PortabilityProfile::Portable;
             let mut strict_git = false;
+            let mut encrypt = false;
+            let mut pass = opts.passphrase.clone();
+            let mut cipher_str = opts.cipher.clone();
+            let mut kdf_fast = opts.kdf_fast;
             let mut free = Vec::new();
             let mut i = 0;
             while i < rest.len() {
@@ -831,6 +898,24 @@ fn execute_image_command(opts: &CliGlobalOpts, args: &[String]) -> FsResult<Stri
                         )?;
                     }
                     "--strict-git" => strict_git = true,
+                    "--encrypt" => encrypt = true,
+                    "--passphrase" => {
+                        i += 1;
+                        pass = Some(
+                            rest.get(i)
+                                .ok_or_else(|| FsError::InvalidArgument("missing --passphrase value".into()))?
+                                .clone(),
+                        );
+                        encrypt = true;
+                    }
+                    "--cipher" => {
+                        i += 1;
+                        cipher_str = rest
+                            .get(i)
+                            .ok_or_else(|| FsError::InvalidArgument("missing --cipher value".into()))?
+                            .clone();
+                    }
+                    "--kdf-fast" => kdf_fast = true,
                     other => free.push(other.to_string()),
                 }
                 i += 1;
@@ -839,11 +924,34 @@ fn execute_image_command(opts: &CliGlobalOpts, args: &[String]) -> FsResult<Stri
                 free.first()
                     .ok_or_else(|| FsError::InvalidArgument("missing output .pfs path".into()))?,
             );
-            let exp_opts = ExportOptions {
+            let mut exp_opts = ExportOptions {
                 portability,
                 strict_git,
                 now_ns: now_unix_ns(),
+                ..ExportOptions::default()
             };
+            let shared_audit = stage5::open_audit_sink(opts)?;
+            if encrypt {
+                let cipher = stage5::parse_cipher_flag(&cipher_str)?;
+                let kdf = if kdf_fast {
+                    KdfParams::fast_for_tests()
+                } else {
+                    KdfParams::default()
+                };
+                exp_opts.encryption = Some(EncryptionPolicy {
+                    scope: EncryptionScope::FullEncryption,
+                    cipher,
+                    kdf,
+                    ..EncryptionPolicy::default()
+                });
+                if let Some(p) = &pass {
+                    exp_opts
+                        .key_providers
+                        .push(stage5::make_passphrase_provider(p, cipher, kdf_fast));
+                    exp_opts.passphrase = Some(p.clone());
+                }
+                exp_opts.audit = shared_audit.clone();
+            }
             let result = match scope.as_str() {
                 "dir" | "directory" => {
                     let src = src_dir.ok_or_else(|| {
@@ -855,11 +963,11 @@ fn execute_image_command(opts: &CliGlobalOpts, args: &[String]) -> FsResult<Stri
                     let sid = SnapshotId(id_arg.ok_or_else(|| {
                         FsError::InvalidArgument("--id <SNAP_ID> required for --scope snapshot".into())
                     })?);
-                    let core = open_cli_core(opts)?;
+                    let core = stage5::open_cli_core_with_crypto_and_audit(opts, shared_audit.clone())?;
                     export_snapshot(&core, VolumeId(opts.vol_id), sid, &out_pfs, &exp_opts)?
                 }
                 "branch" => {
-                    let core = open_cli_core(opts)?;
+                    let core = stage5::open_cli_core_with_crypto_and_audit(opts, shared_audit.clone())?;
                     let bid = if let Some(id) = id_arg {
                         BranchId(id)
                     } else {
@@ -869,17 +977,17 @@ fn execute_image_command(opts: &CliGlobalOpts, args: &[String]) -> FsResult<Stri
                     export_branch(&core, VolumeId(opts.vol_id), bid, &out_pfs, &exp_opts)?
                 }
                 "workspace" => {
-                    let core = open_cli_core(opts)?;
+                    let core = stage5::open_cli_core_with_crypto_and_audit(opts, shared_audit.clone())?;
                     let (ws, sess) = resolve_branch_and_ctx(&core, opts)?;
                     export_workspace(core.fs().as_ref(), &ws, &sess, &out_pfs, &exp_opts)?
                 }
                 "volume" => {
-                    let core = open_cli_core(opts)?;
+                    let core = stage5::open_cli_core_with_crypto_and_audit(opts, shared_audit.clone())?;
                     let vid = VolumeId(id_arg.unwrap_or(opts.vol_id));
                     export_volume(&core, vid, &out_pfs, &exp_opts)?
                 }
                 "pool" => {
-                    let core = open_cli_core(opts)?;
+                    let core = stage5::open_cli_core_with_crypto_and_audit(opts, shared_audit.clone())?;
                     export_pool(&core, &out_pfs, &exp_opts)?
                 }
                 other => {
@@ -905,7 +1013,16 @@ fn execute_image_command(opts: &CliGlobalOpts, args: &[String]) -> FsResult<Stri
                 rest.first()
                     .ok_or_else(|| FsError::InvalidArgument("missing .pfs path".into()))?,
             );
-            let rep = inspect_image(&pfs)?;
+            let rep = if let Some(p) = &opts.passphrase {
+                let cipher = stage5::parse_cipher_flag(&opts.cipher)?;
+                inspect_image_with_keys(
+                    &pfs,
+                    &[stage5::make_passphrase_provider(p, cipher, opts.kdf_fast)],
+                    stage5::open_audit_sink(opts)?,
+                )?
+            } else {
+                inspect_image(&pfs)?
+            };
             Ok(format_output(
                 opts.json,
                 json!({ "inspect": rep }),
@@ -923,7 +1040,16 @@ fn execute_image_command(opts: &CliGlobalOpts, args: &[String]) -> FsResult<Stri
                 rest.first()
                     .ok_or_else(|| FsError::InvalidArgument("missing .pfs path".into()))?,
             );
-            let rep = verify_image(&pfs)?;
+            let rep = if let Some(p) = &opts.passphrase {
+                let cipher = stage5::parse_cipher_flag(&opts.cipher)?;
+                verify_image_with_keys(
+                    &pfs,
+                    &[stage5::make_passphrase_provider(p, cipher, opts.kdf_fast)],
+                    stage5::open_audit_sink(opts)?,
+                )?
+            } else {
+                verify_image(&pfs)?
+            };
             Ok(format_output(
                 opts.json,
                 json!({ "verify": rep }),
@@ -933,6 +1059,30 @@ fn execute_image_command(opts: &CliGlobalOpts, args: &[String]) -> FsResult<Stri
                     rep.blocks_verified,
                     rep.verified_data_bytes
                 ),
+            ))
+        }
+        "key-rotate" => {
+            if rest.len() < 3 {
+                return Err(FsError::InvalidArgument(
+                    "usage: image key-rotate <PFS> <OLD_PASSPHRASE> <NEW_PASSPHRASE>".into(),
+                ));
+            }
+            let pfs = PathBuf::from(&rest[0]);
+            let cipher = stage5::parse_cipher_flag(&opts.cipher)?;
+            let old_p = stage5::make_passphrase_provider(&rest[1], cipher, opts.kdf_fast);
+            let new_p = stage5::make_passphrase_provider(&rest[2], cipher, opts.kdf_fast);
+            let audit = stage5::open_audit_sink(opts)?;
+            let slots = rotate_pfs_key_slots(
+                &pfs,
+                old_p.as_ref(),
+                new_p.as_ref(),
+                "rotated-passphrase",
+                audit,
+            )?;
+            Ok(format_output(
+                opts.json,
+                json!({ "slots": slots }),
+                format!("rotated key slot on {} (active_slots={})", pfs.display(), slots.len()),
             ))
         }
         "restore" => {
@@ -978,7 +1128,7 @@ fn execute_image_command(opts: &CliGlobalOpts, args: &[String]) -> FsResult<Stri
                 free.first()
                     .ok_or_else(|| FsError::InvalidArgument("missing .pfs path".into()))?,
             );
-            let r_opts = RestoreOptions {
+            let mut r_opts = RestoreOptions {
                 portability,
                 strict_git,
                 selector,
@@ -986,7 +1136,16 @@ fn execute_image_command(opts: &CliGlobalOpts, args: &[String]) -> FsResult<Stri
                 overwrite,
                 target_volume_id: None,
                 target_branch: None,
+                ..RestoreOptions::default()
             };
+            if let Some(p) = &opts.passphrase {
+                let cipher = stage5::parse_cipher_flag(&opts.cipher)?;
+                r_opts
+                    .key_providers
+                    .push(stage5::make_passphrase_provider(p, cipher, opts.kdf_fast));
+            }
+            let shared_restore_audit = stage5::open_audit_sink(opts)?;
+            r_opts.audit = shared_restore_audit.clone();
             if let Some(dir) = target_dir {
                 let rep = restore_to_directory(&pfs, &dir, &r_opts)?;
                 Ok(format_output(
@@ -1000,7 +1159,7 @@ fn execute_image_command(opts: &CliGlobalOpts, args: &[String]) -> FsResult<Stri
                     ),
                 ))
             } else if to_pool {
-                let core = open_cli_core(opts)?;
+                let core = stage5::open_cli_core_with_crypto_and_audit(opts, shared_restore_audit)?;
                 let rep = restore_to_pool(&pfs, &core, &r_opts)?;
                 Ok(format_output(
                     opts.json,
@@ -1044,7 +1203,17 @@ fn execute_image_command(opts: &CliGlobalOpts, args: &[String]) -> FsResult<Stri
             let pfs = PathBuf::from(&free[0]);
             let op = free[1].as_str();
             let req_path = free[2].as_str();
-            let lower = PortableImageLower::open(&pfs, selector)?;
+            let lower = if let Some(p) = &opts.passphrase {
+                let cipher = stage5::parse_cipher_flag(&opts.cipher)?;
+                PortableImageLower::open_encrypted(
+                    &pfs,
+                    selector,
+                    vec![stage5::make_passphrase_provider(p, cipher, opts.kdf_fast)],
+                    stage5::open_audit_sink(opts)?,
+                )?
+            } else {
+                PortableImageLower::open(&pfs, selector)?
+            };
             let ino = resolve_lower_path(&lower, req_path)?;
             match op {
                 "ls" => {
