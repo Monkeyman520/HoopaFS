@@ -1,7 +1,9 @@
 use fs_core::{
-    BatchOp, BranchId, CapabilitySet, ChangeSummary, CheckpointId, CommitId, FsError, FsResult,
-    RequiredCap, VolumeId, Workspace, XattrSetFlags, now_unix_ns,
+    BatchOp, BranchId, CapabilitySet, ChangeFeedFilter, ChangeSummary, CheckpointId, CommitId,
+    FsError, FsResult, MergeSessionId, RequiredCap, VolumeId, Workspace, XattrSetFlags,
+    now_unix_ns,
 };
+use fs_sync::{ConflictResolution, compute_commit_diff};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -92,6 +94,36 @@ pub fn list_tools() -> Vec<McpToolDef> {
         })),
         tool("commit_branch", "Publish a commit on the workspace branch", json!({
             "type": "object", "properties": { "message": { "type": "string" } }
+        })),
+        tool("diff_commits", "Compute structured diff between two commits (VER-008)", json!({
+            "type": "object", "properties": { "base_commit": { "type": "integer" }, "target_commit": { "type": "integer" } }, "required": ["base_commit", "target_commit"]
+        })),
+        tool("merge_begin", "Begin a persisted staged 3-way merge (VER-010, INV-016)", json!({
+            "type": "object", "properties": { "source_commit": { "type": "integer" } }, "required": ["source_commit"]
+        })),
+        tool("merge_status", "Inspect a staged merge session", json!({
+            "type": "object", "properties": { "session_id": { "type": "integer" } }, "required": ["session_id"]
+        })),
+        tool("merge_resolve", "Resolve a staged merge conflict path", json!({
+            "type": "object", "properties": { "session_id": { "type": "integer" }, "path": { "type": "string" }, "driver": { "type": "string" }, "manual_utf8": { "type": "string" }, "keep_deleted": { "type": "boolean" } }, "required": ["session_id", "path"]
+        })),
+        tool("merge_commit", "Atomically publish a resolved merge session", json!({
+            "type": "object", "properties": { "session_id": { "type": "integer" }, "message": { "type": "string" } }, "required": ["session_id"]
+        })),
+        tool("merge_abort", "Abort a staged merge session without modifying target HEAD", json!({
+            "type": "object", "properties": { "session_id": { "type": "integer" } }, "required": ["session_id"]
+        })),
+        tool("subscribe_feed", "Subscribe to bounded P1 ChangeFeed push stream (EVT-001)", json!({
+            "type": "object", "properties": { "path_prefixes": { "type": "array", "items": { "type": "string" } }, "event_kinds": { "type": "array", "items": { "type": "string" } }, "buffer": { "type": "integer" } }
+        })),
+        tool("poll_feed", "Poll pending push notices (including ResyncRequired) on a feed subscription", json!({
+            "type": "object", "properties": { "subscription_id": { "type": "integer" }, "limit": { "type": "integer" } }, "required": ["subscription_id"]
+        })),
+        tool("ack_feed_resync", "Acknowledge ResyncRequired and clear lagged subscription state", json!({
+            "type": "object", "properties": { "subscription_id": { "type": "integer" } }, "required": ["subscription_id"]
+        })),
+        tool("audit_recent", "Return recent security/lifecycle audit events (SEC-016)", json!({
+            "type": "object", "properties": { "limit": { "type": "integer" } }
         })),
     ]
 }
@@ -461,6 +493,158 @@ fn execute_tool_sync(
                 now,
             )?;
             serde_json::to_value(node).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "diff_commits" => {
+            let b = args
+                .get("base_commit")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing base_commit".into()))?;
+            let t = args
+                .get("target_commit")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing target_commit".into()))?;
+            let rep = compute_commit_diff(
+                state.core.meta().as_ref(),
+                state.core.blob().as_ref(),
+                CommitId(b),
+                CommitId(t),
+            )?;
+            serde_json::to_value(rep).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "merge_begin" => {
+            state
+                .core
+                .caps()
+                .check(ws.id, sess.id, &ws.capabilities, RequiredCap::VersionAdmin)?;
+            let src = args
+                .get("source_commit")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing source_commit".into()))?;
+            let s = state
+                .merge_engine()
+                .begin_merge(ws.branch_id, CommitId(src), now)?;
+            serde_json::to_value(s).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "merge_status" => {
+            let sid = args
+                .get("session_id")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing session_id".into()))?;
+            let s = state.merge_engine().get_session(MergeSessionId(sid))?;
+            serde_json::to_value(s).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "merge_resolve" => {
+            state
+                .core
+                .caps()
+                .check(ws.id, sess.id, &ws.capabilities, RequiredCap::VersionAdmin)?;
+            let sid = args
+                .get("session_id")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing session_id".into()))?;
+            let path = get_str("path")?;
+            let res = if args.get("keep_deleted").and_then(|v| v.as_bool()).unwrap_or(false) {
+                ConflictResolution::KeepDeleted
+            } else if let Some(txt) = args.get("manual_utf8").and_then(|v| v.as_str()) {
+                ConflictResolution::ManualBytes(txt.as_bytes().to_vec())
+            } else {
+                let drv = args
+                    .get("driver")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("three-way-text")
+                    .to_string();
+                ConflictResolution::Driver(drv)
+            };
+            let s = state
+                .merge_engine()
+                .resolve_conflict(MergeSessionId(sid), &path, res)?;
+            serde_json::to_value(s).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "merge_commit" => {
+            state
+                .core
+                .caps()
+                .check(ws.id, sess.id, &ws.capabilities, RequiredCap::VersionAdmin)?;
+            let sid = args
+                .get("session_id")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing session_id".into()))?;
+            let msg = args
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let node = state
+                .merge_engine()
+                .commit_merge(MergeSessionId(sid), msg, now)?;
+            serde_json::to_value(node).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "merge_abort" => {
+            state
+                .core
+                .caps()
+                .check(ws.id, sess.id, &ws.capabilities, RequiredCap::VersionAdmin)?;
+            let sid = args
+                .get("session_id")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing session_id".into()))?;
+            let sess = state.merge_engine().abort_merge(MergeSessionId(sid), now)?;
+            serde_json::to_value(sess).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "subscribe_feed" => {
+            let prefixes: Vec<String> = args
+                .get("path_prefixes")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let kinds: Vec<String> = args
+                .get("event_kinds")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cap = args
+                .get("buffer")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(fs_core::DEFAULT_FEED_BUFFER_CAPACITY);
+            let sub_id = state.core.ver().subscribe_feed(
+                ws.branch_id,
+                ChangeFeedFilter {
+                    path_prefixes: prefixes,
+                    event_kinds: kinds,
+                },
+                cap,
+            );
+            Ok(json!({ "subscription_id": sub_id, "branch_id": ws.branch_id.0 }))
+        }
+        "poll_feed" => {
+            let sub_id = args
+                .get("subscription_id")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing subscription_id".into()))?;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(64) as usize;
+            let notices = state.core.ver().poll_feed(sub_id, limit)?;
+            serde_json::to_value(notices).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "ack_feed_resync" => {
+            let sub_id = args
+                .get("subscription_id")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| FsError::InvalidArgument("missing subscription_id".into()))?;
+            state.core.ver().ack_feed_resync(sub_id)?;
+            Ok(json!({ "acked": sub_id }))
+        }
+        "audit_recent" => {
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(32) as usize;
+            let events = state.audit.recent(limit)?;
+            serde_json::to_value(events).map_err(|e| FsError::Io(e.to_string()))
         }
         other => Err(FsError::InvalidArgument(format!("unknown MCP tool '{}'", other))),
     }

@@ -1,10 +1,15 @@
-use fs_core::HoopaCore;
+use fs_core::{AuditSink, HoopaCore};
+use fs_crypto::MemoryAuditSink;
+use fs_platform::DesktopMountManager;
+use fs_sync::{InMemorySyncCheckpointStore, MergeDriverRegistry, MergeEngine};
 use std::sync::Arc;
 
 use crate::auth::TokenStore;
 use crate::fuse_mgr::FuseMountManager;
 use crate::runtime::BlockingDispatcher;
 use crate::workspace_registry::WorkspaceRegistry;
+
+pub const DEFAULT_AUDIT_RING_CAPACITY: usize = 2048;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -24,28 +29,54 @@ impl Default for ServerConfig {
 }
 
 /// Shared authoritative state for `StandaloneDaemon` (`fs-server`), owning a single
-/// `HoopaCore` writer and unified cache shared across `MCP`, `Linux FUSE`, and `HTTP` (`INV-013`).
+/// `HoopaCore` writer and unified cache shared across `MCP`, `Linux FUSE`, `DesktopMount`,
+/// and `HTTP` (`INV-013`).
 pub struct DaemonState {
     pub core: Arc<HoopaCore>,
     pub dispatcher: Arc<BlockingDispatcher>,
     pub workspaces: Arc<WorkspaceRegistry>,
     pub tokens: Arc<TokenStore>,
     pub fuse_mgr: Arc<FuseMountManager>,
+    pub desktop_mounts: Arc<DesktopMountManager>,
+    pub audit: Arc<dyn AuditSink>,
+    pub merge_drivers: Arc<MergeDriverRegistry>,
+    pub sync_checkpoints: Arc<InMemorySyncCheckpointStore>,
 }
 
 impl DaemonState {
     pub fn new(core: Arc<HoopaCore>, cfg: &ServerConfig) -> Arc<Self> {
+        let audit: Arc<dyn AuditSink> = Arc::new(MemoryAuditSink::new(DEFAULT_AUDIT_RING_CAPACITY));
+        Self::new_with_audit(core, cfg, audit)
+    }
+
+    pub fn new_with_audit(
+        core: Arc<HoopaCore>,
+        cfg: &ServerConfig,
+        audit: Arc<dyn AuditSink>,
+    ) -> Arc<Self> {
         let dispatcher = Arc::new(BlockingDispatcher::new(cfg.max_blocking_ops));
         let workspaces = Arc::new(WorkspaceRegistry::new(core.clone()));
         let tokens = Arc::new(TokenStore::new(core.caps().clone(), &cfg.admin_token));
         let fuse_mgr = Arc::new(FuseMountManager::new(core.clone(), workspaces.clone()));
+        let desktop_mounts = Arc::new(DesktopMountManager::with_audit_sink(audit.clone()));
+        let merge_drivers = Arc::new(MergeDriverRegistry::new());
+        let sync_checkpoints = Arc::new(InMemorySyncCheckpointStore::new());
         Arc::new(Self {
             core,
             dispatcher,
             workspaces,
             tokens,
             fuse_mgr,
+            desktop_mounts,
+            audit,
+            merge_drivers,
+            sync_checkpoints,
         })
+    }
+
+    pub fn merge_engine(&self) -> MergeEngine {
+        MergeEngine::new(self.core.meta().clone(), self.core.blob().clone())
+            .with_audit_sink(self.audit.clone())
     }
 
     /// Returns the minimum bounded wait deadline configured on either workspace or pool

@@ -1,17 +1,18 @@
 pub mod control_plane;
 pub mod data_plane;
 pub mod middleware;
+pub mod sync_plane;
 
 use axum::Router;
 use axum::routing::{delete, get, post, put};
 use std::sync::Arc;
 
-use crate::mcp::mcp_http_handler;
+use crate::mcp::{mcp_http_handler, mcp_sse_handler};
 use crate::state::DaemonState;
 
 /// Builds the unified `Axum` HTTP router combining data-plane routes, control-plane
-/// admin routes, and the Streamable HTTP MCP endpoint over one authoritative `DaemonState`
-/// (`INV-013`, Wave 2.3).
+/// admin routes, sync/merge/SSE endpoints, and the Streamable HTTP MCP endpoint over one
+/// authoritative `DaemonState` (`INV-013`).
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     Router::new()
         // Data plane (CapabilityToken Bearer auth)
@@ -36,6 +37,11 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
                 .delete(data_plane::delete_xattr),
         )
         .route("/v1/version/commits/watch", get(data_plane::watch_commits))
+        .route(
+            "/v1/version/commits/stream",
+            get(sync_plane::stream_commits_sse),
+        )
+        .route("/v1/version/diff", get(sync_plane::diff_versions_http))
         .route("/v1/version/snapshots", post(data_plane::create_snapshot))
         .route(
             "/v1/version/checkpoints",
@@ -47,8 +53,54 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         )
         .route("/v1/version/branches", post(data_plane::create_branch))
         .route("/v1/version/rollback", post(data_plane::rollback_branch))
+        // Staged 3-way merge endpoints (VER-010, VER-011, INV-016)
+        .route("/v1/merge", get(sync_plane::merge_list_http))
+        .route("/v1/merge/begin", post(sync_plane::merge_begin_http))
+        .route("/v1/merge/{id}", get(sync_plane::merge_get_http))
+        .route(
+            "/v1/merge/{id}/resolve",
+            post(sync_plane::merge_resolve_http),
+        )
+        .route(
+            "/v1/merge/{id}/commit",
+            post(sync_plane::merge_commit_http),
+        )
+        .route("/v1/merge/{id}/abort", post(sync_plane::merge_abort_http))
+        // Cross-device resumable sync endpoints (SYN-003..008, SYN-012, INV-015)
+        .route("/v1/sync/negotiate", post(sync_plane::sync_negotiate))
+        .route("/v1/sync/blobs/check", post(sync_plane::sync_check_blobs))
+        .route("/v1/sync/blobs/stage", post(sync_plane::sync_stage_blob))
+        .route("/v1/sync/blobs/retire", post(sync_plane::sync_retire_blobs))
+        .route("/v1/sync/blobs/{id}", get(sync_plane::sync_fetch_blob))
+        .route(
+            "/v1/sync/commits/{id}",
+            get(sync_plane::sync_fetch_commit_tree),
+        )
+        .route("/v1/sync/commits/stage", post(sync_plane::sync_stage_commit))
+        .route("/v1/sync/branches/{id}", get(sync_plane::sync_fetch_branch))
+        .route(
+            "/v1/sync/delta/fastcdc/chunks",
+            post(sync_plane::sync_fastcdc_chunks),
+        )
+        .route(
+            "/v1/sync/delta/fastcdc/apply",
+            post(sync_plane::sync_apply_fastcdc_delta),
+        )
+        .route(
+            "/v1/sync/delta/rsync/signatures",
+            post(sync_plane::sync_rsync_signatures),
+        )
+        .route(
+            "/v1/sync/delta/rsync/apply",
+            post(sync_plane::sync_apply_rsync_delta),
+        )
+        .route("/v1/sync/publish", post(sync_plane::sync_publish))
+        .route(
+            "/v1/sync/checkpoints/{id}",
+            get(sync_plane::sync_get_checkpoint).put(sync_plane::sync_put_checkpoint),
+        )
         // Unified Streamable HTTP MCP endpoint (CapabilityToken Bearer auth)
-        .route("/mcp", post(mcp_http_handler))
+        .route("/mcp", post(mcp_http_handler).get(mcp_sse_handler))
         // Control plane (Admin Bearer auth)
         .route("/v1/admin/health", get(control_plane::health))
         .route("/v1/admin/volumes", post(control_plane::init_volume))
@@ -86,6 +138,26 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route(
             "/v1/admin/fuse/mounts/{id}",
             delete(control_plane::unmount_fuse),
+        )
+        .route(
+            "/v1/admin/audit/events",
+            get(sync_plane::admin_audit_events),
+        )
+        .route(
+            "/v1/admin/audit/verify",
+            post(sync_plane::admin_audit_verify),
+        )
+        .route(
+            "/v1/admin/mounts/capabilities",
+            get(sync_plane::admin_mount_capabilities),
+        )
+        .route(
+            "/v1/admin/mounts",
+            get(sync_plane::admin_list_mounts).post(sync_plane::admin_start_mount),
+        )
+        .route(
+            "/v1/admin/mounts/{id}",
+            delete(sync_plane::admin_stop_mount),
         )
         .with_state(state)
 }

@@ -1,9 +1,14 @@
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use fs_core::ChangeFeedFilter;
+use serde::Deserialize;
 use serde_json::{Value, json};
+use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::auth::TokenPrincipal;
@@ -178,4 +183,127 @@ pub async fn mcp_http_handler(
             out
         }
     }
+}
+
+#[derive(Deserialize, Default)]
+pub struct McpSseQuery {
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub buffer: Option<usize>,
+    #[serde(default)]
+    pub max_events: Option<usize>,
+}
+
+/// MCP Streamable HTTP (`GET /mcp`) SSE push notification stream emitting JSON-RPC 2.0
+/// `notifications/hoopafs/change_feed` notifications (including `ResyncRequired`, `EVT-001` P1).
+pub async fn mcp_sse_handler(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Query(q): Query<McpSseQuery>,
+) -> Response {
+    let Some(auth_hdr) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({ "error": "missing Authorization Bearer token" })),
+        )
+            .into_response();
+    };
+    let Some(token) = auth_hdr.strip_prefix("Bearer ").map(str::trim) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({ "error": "invalid Authorization scheme" })),
+        )
+            .into_response();
+    };
+    let principal = match state.tokens.authenticate(token) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let Ok(entry) = state.workspaces.get(principal.workspace_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({ "error": "workspace not found" })),
+        )
+            .into_response();
+    };
+
+    let mut filter = ChangeFeedFilter::default();
+    if let Some(p) = q.prefix.filter(|s| !s.is_empty()) {
+        filter.path_prefixes.push(p);
+    }
+    if let Some(k) = q.kind.filter(|s| !s.is_empty()) {
+        filter.event_kinds.push(k);
+    }
+    let cap = q.buffer.unwrap_or(fs_core::DEFAULT_FEED_BUFFER_CAPACITY).max(1);
+    let sub_id = state.core.ver().subscribe_feed(entry.workspace.branch_id, filter, cap);
+    let max_events = q.max_events;
+
+    struct McpSubGuard {
+        state: Arc<DaemonState>,
+        sub_id: u64,
+    }
+    impl Drop for McpSubGuard {
+        fn drop(&mut self) {
+            self.state.core.ver().unsubscribe_feed(self.sub_id);
+        }
+    }
+
+    let stream = futures_util::stream::unfold(
+        (
+            Arc::clone(&state),
+            sub_id,
+            Vec::new(),
+            0usize,
+            max_events,
+            McpSubGuard {
+                state: Arc::clone(&state),
+                sub_id,
+            },
+        ),
+        |(state, sub_id, mut pending, mut sent, max_events, guard)| async move {
+            if let Some(max) = max_events {
+                if sent >= max {
+                    return None;
+                }
+            }
+            loop {
+                if pending.is_empty() {
+                    if let Ok(polled) = state.core.ver().poll_feed(sub_id, 64) {
+                        pending.extend(polled);
+                    }
+                }
+                if !pending.is_empty() {
+                    let notice = pending.remove(0);
+                    let notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/hoopafs/change_feed",
+                        "params": notice,
+                    });
+                    let data = serde_json::to_string(&notif).unwrap_or_else(|_| "{}".into());
+                    sent += 1;
+                    return Some((
+                        Ok::<Event, Infallible>(Event::default().event("message").data(data)),
+                        (state, sub_id, pending, sent, max_events, guard),
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        },
+    );
+
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
 }

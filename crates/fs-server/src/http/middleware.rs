@@ -18,13 +18,18 @@ impl From<FsError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code) = match &self.0 {
-            FsError::PermissionDenied(_) => (StatusCode::FORBIDDEN, "EACCES"),
+            FsError::PermissionDenied(_)
+            | FsError::DecryptionFailed(_)
+            | FsError::KeyLocked(_) => (StatusCode::FORBIDDEN, "EACCES"),
             FsError::NamespaceEscape(_) => (StatusCode::FORBIDDEN, "EACCES_ESCAPE"),
             FsError::NotFound => (StatusCode::NOT_FOUND, "ENOENT"),
             FsError::AlreadyExists => (StatusCode::CONFLICT, "EEXIST"),
             FsError::NotEmpty => (StatusCode::CONFLICT, "ENOTEMPTY"),
-            FsError::Conflict(_) => (StatusCode::CONFLICT, "ECONFLICT"),
+            FsError::Conflict(_)
+            | FsError::MergeConflict(_)
+            | FsError::SyncDiverged(_) => (StatusCode::CONFLICT, "ECONFLICT"),
             FsError::StaleEpoch => (StatusCode::GONE, "ESTALE"),
+            FsError::ResyncRequired => (StatusCode::GONE, "ERESYNC"),
             FsError::QuotaExceeded(_) => (StatusCode::TOO_MANY_REQUESTS, "EDQUOT"),
             FsError::RateLimited(_) => (StatusCode::TOO_MANY_REQUESTS, "EAGAIN"),
             FsError::WouldBlock(_) => (StatusCode::CONFLICT, "EAGAIN"),
