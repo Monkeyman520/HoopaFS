@@ -4,7 +4,8 @@ use fs_core::{
     ExportedDentryRecord, FsError, FsResult, Generation, InodeId, InodeMeta, LogicalLineageId,
     MergeSessionId, MetaOp, MetadataMemoryStats, MutationPlan, NodeKind, ObjectRecord, OperationId,
     PoolId, ROOT_INODE_ID, ReadCheck, ReaddirCookie, ReaddirPage, RetentionRoots, SnapshotId,
-    SnapshotMeta, StagedMergeSession, StagedMergeStatus, SyncAnchor, VolumeId,
+    FencingToken, LeaseId, LeaseRecord, ShardMapSnapshot, SnapshotMeta, StagedMergeSession,
+    StagedMergeStatus, SyncAnchor, VolumeId,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -323,6 +324,9 @@ pub struct MetadataCoreState {
     pub op_order: VecDeque<OperationId>,
     pub ephemeral_views: HashMap<u64, EphemeralView>,
     pub merge_sessions: HashMap<MergeSessionId, StagedMergeSession>,
+    pub leases: BTreeMap<BranchId, LeaseRecord>,
+    pub max_fencing_token: u64,
+    pub shard_map: Option<ShardMapSnapshot>,
     pub next_id: u64,
     pub durable_rev: u64,
     pub feed_seq: u64,
@@ -348,6 +352,9 @@ impl MetadataCoreState {
             durable_rev: 0,
             feed_seq: 0,
             next_view_id: 1,
+            leases: BTreeMap::new(),
+            max_fencing_token: 0,
+            shard_map: None,
         }
     }
 
@@ -355,6 +362,15 @@ impl MetadataCoreState {
         let base = self.next_id;
         self.next_id = self.next_id.saturating_add(count.max(1));
         base
+    }
+
+    pub fn set_shard_namespace(&mut self, shard_id: u64) {
+        if shard_id > 0 {
+            let base = (shard_id << 40) | 1;
+            if self.next_id < base {
+                self.next_id = base;
+            }
+        }
     }
 
     pub fn init_volume(
@@ -368,7 +384,7 @@ impl MetadataCoreState {
         }
         let branch_id = BranchId(self.alloc_id(1));
         let commit_id = CommitId(self.alloc_id(1));
-        let lineage_id = LogicalLineageId(self.alloc_id(1));
+        let lineage_id = LogicalLineageId((self.pool_id.0 << 40) | self.alloc_id(1));
 
         let root = InodeMeta::new_dir(ROOT_INODE_ID, Generation(1), root_mode, now_ns);
         let inodes = PersistentBTree::new().insert(ROOT_INODE_ID.0, root);
@@ -702,7 +718,7 @@ impl MetadataCoreState {
         now_ns: u64,
     ) -> FsResult<CommitNode> {
         let commit_id = CommitId(self.alloc_id(1));
-        let lineage_id = custom_lineage.unwrap_or_else(|| LogicalLineageId(self.alloc_id(1)));
+        let lineage_id = custom_lineage.unwrap_or_else(|| LogicalLineageId((self.pool_id.0 << 40) | self.alloc_id(1)));
         self.feed_seq += 1;
         let seq = self.feed_seq;
 
@@ -1224,6 +1240,103 @@ impl MetadataCoreState {
         });
 
         Ok(updated_meta)
+    }
+
+    pub fn record_lease(&mut self, mut rec: LeaseRecord) {
+        if rec.fencing_token.0 > self.max_fencing_token {
+            self.max_fencing_token = rec.fencing_token.0;
+        }
+        if let Some(existing) = self.leases.get(&rec.branch_id) {
+            if existing.fencing_token > rec.fencing_token {
+                rec = existing.clone();
+            }
+        }
+        self.leases.insert(rec.branch_id, rec);
+    }
+
+    pub fn revoke_lease(
+        &mut self,
+        branch_id: BranchId,
+        lease_id: LeaseId,
+        fencing_token: FencingToken,
+    ) {
+        if fencing_token.0 > self.max_fencing_token {
+            self.max_fencing_token = fencing_token.0;
+        }
+        if let Some(existing) = self.leases.get_mut(&branch_id) {
+            if existing.lease_id == lease_id || existing.fencing_token <= fencing_token {
+                existing.revoked = true;
+            }
+        }
+    }
+
+    pub fn set_shard_map(&mut self, map: ShardMapSnapshot) {
+        let should_update = self
+            .shard_map
+            .as_ref()
+            .map(|cur| map.epoch >= cur.epoch)
+            .unwrap_or(true);
+        if should_update {
+            self.shard_map = Some(map);
+        }
+    }
+
+    /// Computes a deterministic BLAKE3 digest across canonical sorted state for cross-replica equality checks.
+    pub fn canonical_digest(&self) -> [u8; 32] {
+        let volumes: BTreeMap<_, _> = self.volumes.iter().map(|(&k, &v)| (k, v)).collect();
+        let branches: Vec<_> = {
+            let mut keys: Vec<_> = self.branches.keys().copied().collect();
+            keys.sort();
+            keys.into_iter()
+                .map(|bid| {
+                    let b = &self.branches[&bid];
+                    let mut inodes = Vec::new();
+                    b.inodes.iter_all(|k, v| inodes.push((*k, v.clone())));
+                    let mut dentries = Vec::new();
+                    b.dentries.iter_all(|k, v| dentries.push((k.clone(), *v)));
+                    (&b.meta, inodes, dentries)
+                })
+                .collect()
+        };
+        let commits: Vec<_> = {
+            let mut keys: Vec<_> = self.commits.keys().copied().collect();
+            keys.sort();
+            keys.into_iter()
+                .map(|cid| {
+                    let c = &self.commits[&cid];
+                    let mut inodes = Vec::new();
+                    c.inodes.iter_all(|k, v| inodes.push((*k, v.clone())));
+                    let mut dentries = Vec::new();
+                    c.dentries.iter_all(|k, v| dentries.push((k.clone(), *v)));
+                    (&c.node, inodes, dentries)
+                })
+                .collect()
+        };
+        let snapshots: BTreeMap<_, _> = self.snapshots.iter().map(|(&k, v)| (k, v)).collect();
+        let sync_anchors: BTreeMap<_, _> = self.sync_anchors.iter().map(|(&k, v)| (k, v)).collect();
+        let objects: BTreeMap<_, _> = self.objects.iter().map(|(&k, v)| (k, v)).collect();
+        let op_cache: BTreeMap<_, _> = self.op_cache.iter().map(|(&k, v)| (k, v)).collect();
+        let merge_sessions: BTreeMap<_, _> =
+            self.merge_sessions.iter().map(|(&k, v)| (k, v)).collect();
+        let bytes = serde_json::to_vec(&(
+            self.pool_id,
+            self.next_id,
+            self.durable_rev,
+            self.feed_seq,
+            volumes,
+            branches,
+            commits,
+            snapshots,
+            sync_anchors,
+            objects,
+            op_cache,
+            merge_sessions,
+            &self.leases,
+            self.max_fencing_token,
+            &self.shard_map,
+        ))
+        .unwrap_or_default();
+        *blake3::hash(&bytes).as_bytes()
     }
 }
 

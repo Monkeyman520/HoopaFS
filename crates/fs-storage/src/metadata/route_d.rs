@@ -4,8 +4,9 @@ use fs_core::{
     DurabilityDevice, DurabilityMode, FormatHeader, FsError, FsResult, InodeId, InodeMeta,
     LocationGeneration, LogicalLineageId, MAGIC_CKPT, MAGIC_WAL, MergeSessionId,
     MetadataMemoryStats, MetadataStore, MutationPlan, ObjectRecord, OperationId, PhysicalLocation,
-    PoolId, ReaddirCookie, ReaddirPage, ReserveClass, RetentionRoots, SnapshotId, SnapshotMeta,
-    StagedMergeSession, SyncAnchor, VolumeId,
+    FencingToken, LeaseId, LeaseRecord, PoolId, ReaddirCookie, ReaddirPage, ReserveClass,
+    RetentionRoots, ShardMapSnapshot, SnapshotId, SnapshotMeta, StagedMergeSession, SyncAnchor,
+    VolumeId,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -139,9 +140,94 @@ impl DurabilityDevice for HostDirDevice {
         Ok(())
     }
 }
+/// In-memory `DurabilityDevice` for deterministic in-process Raft/RouteD replicas.
+#[derive(Debug, Default)]
+pub struct MemoryDurabilityDevice {
+    files: Mutex<HashMap<u64, Vec<u8>>>,
+}
+
+impl MemoryDurabilityDevice {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl DurabilityDevice for MemoryDurabilityDevice {
+    fn write_at(
+        &self,
+        file_id: u64,
+        offset: u64,
+        data: &[u8],
+        _reserve: ReserveClass,
+    ) -> FsResult<()> {
+        let mut g = self.files.lock();
+        let buf = g.entry(file_id).or_default();
+        let end = offset as usize + data.len();
+        if buf.len() < end {
+            buf.resize(end, 0);
+        }
+        buf[offset as usize..end].copy_from_slice(data);
+        Ok(())
+    }
+
+    fn append(&self, file_id: u64, data: &[u8], _reserve: ReserveClass) -> FsResult<u64> {
+        let mut g = self.files.lock();
+        let buf = g.entry(file_id).or_default();
+        let off = buf.len() as u64;
+        buf.extend_from_slice(data);
+        Ok(off)
+    }
+
+    fn read_at(&self, file_id: u64, offset: u64, len: usize) -> FsResult<Vec<u8>> {
+        let g = self.files.lock();
+        let buf = g.get(&file_id).ok_or(FsError::NotFound)?;
+        let off = offset as usize;
+        if off >= buf.len() {
+            return Ok(Vec::new());
+        }
+        let end = (off + len).min(buf.len());
+        Ok(buf[off..end].to_vec())
+    }
+
+    fn sync_data(&self, _file_id: u64) -> FsResult<()> {
+        Ok(())
+    }
+
+    fn sync_all(&self) -> FsResult<()> {
+        Ok(())
+    }
+
+    fn file_len(&self, file_id: u64) -> FsResult<u64> {
+        let g = self.files.lock();
+        g.get(&file_id)
+            .map(|b| b.len() as u64)
+            .ok_or(FsError::NotFound)
+    }
+
+    fn remove_file(&self, file_id: u64) -> FsResult<()> {
+        self.files.lock().remove(&file_id);
+        Ok(())
+    }
+}
+
+/// Typed result produced by deterministic replicated `WalOp` application (`RouteDMetadataStore`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RouteDApplyOutput {
+    Unit,
+    InitVolume {
+        branch_id: BranchId,
+        commit_id: CommitId,
+    },
+    CommitOutcome(CommitOutcome),
+    BranchMeta(BranchMeta),
+    SnapshotMeta(SnapshotMeta),
+    CommitNode(CommitNode),
+    AllocBase(u64),
+    Bool(bool),
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-enum WalOp {
+pub enum WalOp {
     InitVolume {
         volume_id: VolumeId,
         root_mode: u32,
@@ -221,6 +307,13 @@ enum WalOp {
         summary: ChangeSummary,
         now_ns: u64,
     },
+    RecordLease(LeaseRecord),
+    RevokeLease {
+        branch_id: BranchId,
+        lease_id: LeaseId,
+        fencing_token: FencingToken,
+    },
+    SetShardMap(ShardMapSnapshot),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +354,12 @@ struct CheckpointPayload {
     op_cache: Vec<(OperationId, ([u8; 32], CommitOutcome))>,
     #[serde(default)]
     merge_sessions: Vec<StagedMergeSession>,
+    #[serde(default)]
+    leases: Vec<LeaseRecord>,
+    #[serde(default)]
+    max_fencing_token: u64,
+    #[serde(default)]
+    shard_map: Option<ShardMapSnapshot>,
 }
 
 struct RouteDInner {
@@ -481,6 +580,11 @@ impl RouteDMetadataStore {
         for sess in ckpt.merge_sessions {
             s.merge_sessions.insert(sess.session_id, sess);
         }
+        s.max_fencing_token = ckpt.max_fencing_token;
+        s.shard_map = ckpt.shard_map;
+        for lease in ckpt.leases {
+            s.record_lease(lease);
+        }
         s
     }
 
@@ -537,20 +641,28 @@ impl RouteDMetadataStore {
             feeds: s.feeds.iter().map(|(&k, v)| (k, v.clone())).collect(),
             op_cache,
             merge_sessions: s.merge_sessions.values().cloned().collect(),
+            leases: s.leases.values().cloned().collect(),
+            max_fencing_token: s.max_fencing_token,
+            shard_map: s.shard_map.clone(),
         }
     }
 
-    fn replay_op(state: &mut MetadataCoreState, op: WalOp) -> FsResult<()> {
+    fn replay_op(state: &mut MetadataCoreState, op: WalOp) -> FsResult<RouteDApplyOutput> {
         match op {
             WalOp::InitVolume {
                 volume_id,
                 root_mode,
                 now_ns,
             } => {
-                let _ = state.init_volume(volume_id, root_mode, now_ns)?;
+                let (branch_id, commit_id) = state.init_volume(volume_id, root_mode, now_ns)?;
+                Ok(RouteDApplyOutput::InitVolume {
+                    branch_id,
+                    commit_id,
+                })
             }
             WalOp::ApplyPlan(plan) => {
-                let _ = state.apply_plan(plan)?;
+                let out = state.apply_plan(plan)?;
+                Ok(RouteDApplyOutput::CommitOutcome(out))
             }
             WalOp::CreateSnapshot {
                 volume_id,
@@ -559,10 +671,15 @@ impl RouteDMetadataStore {
                 durable,
                 now_ns,
             } => {
-                let _ = state.create_snapshot(volume_id, branch_id, name, durable, now_ns)?;
+                let snap = state.create_snapshot(volume_id, branch_id, name, durable, now_ns)?;
+                if durable {
+                    state.mark_all_durable();
+                }
+                Ok(RouteDApplyOutput::SnapshotMeta(snap))
             }
             WalOp::DeleteSnapshot(snap) => {
                 let _ = state.snapshots.remove(&snap);
+                Ok(RouteDApplyOutput::Unit)
             }
             WalOp::CreateBranch {
                 volume_id,
@@ -570,17 +687,20 @@ impl RouteDMetadataStore {
                 base_commit,
                 now_ns,
             } => {
-                let _ = state.create_branch(volume_id, name, base_commit, now_ns)?;
+                let meta = state.create_branch(volume_id, name, base_commit, now_ns)?;
+                Ok(RouteDApplyOutput::BranchMeta(meta))
             }
             WalOp::DeleteBranch(branch_id) => {
                 let _ = state.branches.remove(&branch_id);
                 let _ = state.feeds.remove(&branch_id);
+                Ok(RouteDApplyOutput::Unit)
             }
             WalOp::RollbackBranch {
                 branch_id,
                 target_commit,
             } => {
-                let _ = state.rollback_branch(branch_id, target_commit)?;
+                let meta = state.rollback_branch(branch_id, target_commit)?;
+                Ok(RouteDApplyOutput::BranchMeta(meta))
             }
             WalOp::PublishCommit {
                 branch_id,
@@ -588,16 +708,20 @@ impl RouteDMetadataStore {
                 summary,
                 now_ns,
             } => {
-                let _ = state.publish_commit(branch_id, message, summary, now_ns)?;
+                let node = state.publish_commit(branch_id, message, summary, now_ns)?;
+                Ok(RouteDApplyOutput::CommitNode(node))
             }
             WalOp::RegisterSyncAnchor(anc) => {
                 state.sync_anchors.insert(anc.anchor_id, anc);
+                Ok(RouteDApplyOutput::Unit)
             }
             WalOp::RemoveSyncAnchor(id) => {
                 state.sync_anchors.remove(&id);
+                Ok(RouteDApplyOutput::Unit)
             }
             WalOp::PutObject(rec) => {
                 state.objects.insert(rec.blob_id, rec);
+                Ok(RouteDApplyOutput::Unit)
             }
             WalOp::TransitionObject {
                 blob_id,
@@ -609,6 +733,7 @@ impl RouteDMetadataStore {
                         rec.state = next;
                     }
                 }
+                Ok(RouteDApplyOutput::Unit)
             }
             WalOp::UpdateObjectLocation {
                 blob_id,
@@ -620,9 +745,11 @@ impl RouteDMetadataStore {
                         rec.location = new_location;
                     }
                 }
+                Ok(RouteDApplyOutput::Unit)
             }
             WalOp::AllocIds(count) => {
-                let _ = state.alloc_id(count);
+                let base = state.alloc_id(count);
+                Ok(RouteDApplyOutput::AllocBase(base))
             }
             WalOp::PromoteView {
                 branch_id: _,
@@ -647,7 +774,8 @@ impl RouteDMetadataStore {
                         dentries: dt,
                     },
                 );
-                state.snapshots.insert(snap.id, snap);
+                state.snapshots.insert(snap.id, snap.clone());
+                Ok(RouteDApplyOutput::SnapshotMeta(snap))
             }
             WalOp::PublishRestoredCommit {
                 volume_id: _,
@@ -657,7 +785,7 @@ impl RouteDMetadataStore {
                 message,
                 created_ns,
             } => {
-                let _ = state.publish_commit_with_lineage(
+                let node = state.publish_commit_with_lineage(
                     branch_id,
                     Some(parents),
                     Some(lineage_id),
@@ -665,6 +793,7 @@ impl RouteDMetadataStore {
                     ChangeSummary::default(),
                     created_ns,
                 )?;
+                Ok(RouteDApplyOutput::CommitNode(node))
             }
             WalOp::PublishMergeCommit {
                 volume_id,
@@ -674,7 +803,7 @@ impl RouteDMetadataStore {
                 summary,
                 now_ns,
             } => {
-                let _ = state.publish_merge_commit(
+                let node = state.publish_merge_commit(
                     volume_id,
                     branch_id,
                     parents,
@@ -682,15 +811,19 @@ impl RouteDMetadataStore {
                     summary,
                     now_ns,
                 )?;
+                Ok(RouteDApplyOutput::CommitNode(node))
             }
             WalOp::PutMergeSession(sess) => {
                 state.put_merge_session(sess);
+                Ok(RouteDApplyOutput::Unit)
             }
             WalOp::DeleteMergeSession(session_id) => {
-                let _ = state.delete_merge_session(session_id);
+                let existed = state.delete_merge_session(session_id);
+                Ok(RouteDApplyOutput::Bool(existed))
             }
             WalOp::ImportCommitSnapshot(export) => {
                 state.import_commit_snapshot(export)?;
+                Ok(RouteDApplyOutput::Unit)
             }
             WalOp::AdvanceBranchHeadChecked {
                 branch_id,
@@ -700,7 +833,7 @@ impl RouteDMetadataStore {
                 summary,
                 now_ns,
             } => {
-                let _ = state.advance_branch_head_checked(
+                let meta = state.advance_branch_head_checked(
                     branch_id,
                     expected_head,
                     expected_epoch,
@@ -708,9 +841,25 @@ impl RouteDMetadataStore {
                     summary,
                     now_ns,
                 )?;
+                Ok(RouteDApplyOutput::BranchMeta(meta))
+            }
+            WalOp::RecordLease(rec) => {
+                state.record_lease(rec);
+                Ok(RouteDApplyOutput::Unit)
+            }
+            WalOp::RevokeLease {
+                branch_id,
+                lease_id,
+                fencing_token,
+            } => {
+                state.revoke_lease(branch_id, lease_id, fencing_token);
+                Ok(RouteDApplyOutput::Unit)
+            }
+            WalOp::SetShardMap(map) => {
+                state.set_shard_map(map);
+                Ok(RouteDApplyOutput::Unit)
             }
         }
-        Ok(())
     }
 
     fn append_wal(&self, inner: &mut RouteDInner, op: WalOp, force_sync: bool) -> FsResult<()> {
@@ -780,6 +929,125 @@ impl RouteDMetadataStore {
         let mut inner = self.inner.lock();
         self.write_checkpoint_locked(&mut inner)
     }
+
+    pub fn encode_wal_op(op: &WalOp) -> FsResult<Vec<u8>> {
+        serde_json::to_vec(op).map_err(|e| FsError::Io(e.to_string()))
+    }
+
+    pub fn decode_wal_op(bytes: &[u8]) -> FsResult<WalOp> {
+        serde_json::from_slice(bytes).map_err(|e| FsError::CorruptionDetected(e.to_string()))
+    }
+
+    /// Deterministically applies a consensus-committed `WalOp`, persists it to the local WAL/checkpoint,
+    /// and returns its typed output (`RouteDApplyOutput`) (`ADR-0008`, `ADR-0018`, `INV-024`).
+    pub fn apply_replicated_wal_op(&self, op: WalOp) -> FsResult<RouteDApplyOutput> {
+        let mut g = self.inner.lock();
+        if let WalOp::ApplyPlan(ref plan) = op {
+            if let Some(existing) = g.state.lookup_operation(plan.op_id, plan.payload_digest)? {
+                return Ok(RouteDApplyOutput::CommitOutcome(existing));
+            }
+        }
+        let out = Self::replay_op(&mut g.state, op.clone())?;
+        let force_sync = self.durability == DurabilityMode::Durable
+            || matches!(
+                &out,
+                RouteDApplyOutput::CommitOutcome(CommitOutcome::Committed { .. })
+            );
+        self.append_wal(&mut g, op, force_sync)?;
+        if force_sync {
+            g.state.mark_all_durable();
+        }
+        Ok(out)
+    }
+
+    /// Exports a CRC32C-framed canonical checkpoint snapshot for Raft `InstallSnapshot`.
+    pub fn export_snapshot_bytes(&self) -> FsResult<Vec<u8>> {
+        let g = self.inner.lock();
+        let payload = Self::build_checkpoint_payload(&g);
+        let encoded = serde_json::to_vec(&payload).map_err(|e| FsError::Io(e.to_string()))?;
+        let crc = crc32fast::hash(&encoded);
+        let hdr = FormatHeader::new(MAGIC_CKPT, CURRENT_FORMAT_VERSION, 0, 0, 0).encode();
+        let mut out = Vec::with_capacity(hdr.len() + 8 + encoded.len());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&encoded);
+        Ok(out)
+    }
+
+    /// Atomically verifies and installs a checkpoint snapshot received via Raft `InstallSnapshot` (`INV-004`).
+    pub fn install_snapshot_bytes(&self, raw: &[u8]) -> FsResult<()> {
+        let hdr = FormatHeader::decode(raw)?;
+        hdr.validate(MAGIC_CKPT, CURRENT_FORMAT_VERSION, 0)?;
+        let off = fs_core::FORMAT_HEADER_LEN;
+        if raw.len() < off + 8 {
+            return Err(FsError::CorruptionDetected("truncated snapshot".into()));
+        }
+        let plen = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
+        let pcrc = u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+        let data_start = off + 8;
+        if raw.len() < data_start + plen {
+            return Err(FsError::CorruptionDetected("truncated snapshot body".into()));
+        }
+        let slice = &raw[data_start..data_start + plen];
+        if crc32fast::hash(slice) != pcrc {
+            return Err(FsError::CorruptionDetected("snapshot crc32c mismatch".into()));
+        }
+        let payload: CheckpointPayload = serde_json::from_slice(slice)
+            .map_err(|e| FsError::CorruptionDetected(e.to_string()))?;
+
+        let mut g = self.inner.lock();
+        let next_ckpt_gen = g.ckpt_gen.max(payload.ckpt_gen) + 1;
+        let wal_seq = payload.wal_seq;
+        g.state = Self::hydrate_state(payload);
+        g.wal_seq = wal_seq;
+        g.ckpt_gen = next_ckpt_gen;
+        g.ops_since_ckpt = 0;
+
+        let target_file = if next_ckpt_gen % 2 == 1 {
+            FILE_CKPT_0
+        } else {
+            FILE_CKPT_1
+        };
+        self.device.remove_file(target_file)?;
+        self.device
+            .write_at(target_file, 0, raw, ReserveClass::MetadataReserve)?;
+        self.device.sync_data(target_file)?;
+
+        self.device.remove_file(FILE_WAL)?;
+        let wal_hdr = FormatHeader::new(MAGIC_WAL, CURRENT_FORMAT_VERSION, 0, 0, 0).encode();
+        self.device
+            .write_at(FILE_WAL, 0, &wal_hdr, ReserveClass::MetadataReserve)?;
+        if self.durability != DurabilityMode::Volatile {
+            self.device.sync_data(FILE_WAL)?;
+        }
+        g.wal_pending_bytes = 0;
+        Ok(())
+    }
+
+    pub fn state_hash(&self) -> [u8; 32] {
+        self.inner.lock().state.canonical_digest()
+    }
+
+    pub fn get_branch_lease(&self, branch: BranchId) -> Option<LeaseRecord> {
+        self.inner.lock().state.leases.get(&branch).cloned()
+    }
+
+    pub fn list_branch_leases(&self) -> Vec<LeaseRecord> {
+        self.inner.lock().state.leases.values().cloned().collect()
+    }
+
+    pub fn max_fencing_token(&self) -> FencingToken {
+        FencingToken(self.inner.lock().state.max_fencing_token)
+    }
+
+    pub fn get_shard_map(&self) -> Option<ShardMapSnapshot> {
+        self.inner.lock().state.shard_map.clone()
+    }
+
+    pub fn set_shard_namespace(&self, shard_id: u64) {
+        self.inner.lock().state.set_shard_namespace(shard_id);
+    }
 }
 
 impl MetadataStore for RouteDMetadataStore {
@@ -828,10 +1096,15 @@ impl MetadataStore for RouteDMetadataStore {
             return Ok(existing);
         }
         let outcome = g.state.apply_plan(plan.clone())?;
-        if matches!(outcome, CommitOutcome::Committed { .. }) {
+        if matches!(
+            outcome,
+            CommitOutcome::Committed { .. }
+                | CommitOutcome::Conflict { .. }
+                | CommitOutcome::Aborted { .. }
+        ) {
             let sync = plan.durability == DurabilityMode::Durable;
             self.append_wal(&mut g, WalOp::ApplyPlan(plan), sync)?;
-            if sync {
+            if sync && matches!(outcome, CommitOutcome::Committed { .. }) {
                 g.state.mark_all_durable();
             }
         }

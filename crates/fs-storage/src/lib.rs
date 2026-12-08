@@ -28,5 +28,6 @@ pub use lock::PoolLock;
 pub use lower::{HostDirFrozenLower, TarCompression, TarFrozenLower, ZipFrozenLower};
 pub use metadata::{
     DEFAULT_MAX_CHAIN_DEPTH, HostDirDevice, MemoryMetadataStore, PersistentBTree,
-    RouteCMetadataStore, RouteDMetadataStore,
+    MemoryDurabilityDevice, RouteCMetadataStore, RouteDApplyOutput, RouteDMetadataStore,
+    RouteDWalOp,
 };
