@@ -7,6 +7,8 @@ members = [
     "crates/fs-server",
     "crates/fs-image",
     "crates/fs-cli",
+    "crates/fs-crypto",
+    "crates/fs-sync",
     "tests",
 ]
 exclude = ["prototypes"]
@@ -32,8 +34,16 @@ proptest = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "io-std", "io-util", "time", "signal"] }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
+chacha20poly1305 = "0.10"
+aes-gcm = "0.10"
+argon2 = "0.5"
+zeroize = { version = "1.8", features = ["derive"] }
+base64 = "0.22"
+futures-util = "0.3"
 fs-core = { path = "crates/fs-core" }
 fs-storage = { path = "crates/fs-storage" }
 fs-platform = { path = "crates/fs-platform" }
 fs-server = { path = "crates/fs-server" }
 fs-image = { path = "crates/fs-image" }
+fs-crypto = { path = "crates/fs-crypto" }
+fs-sync = { path = "crates/fs-sync" }
