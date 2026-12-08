@@ -1,22 +1,27 @@
 use fs_core::{
-    BranchId, CapabilitySet, CommitId, CommitOutcome, DurabilityMode, FilesystemProvider, FsError,
-    FsResult, HoopaCore, MetaOp, MutationPlan, OperationId, PortabilityProfile, QuotaConfig,
-    ROOT_INODE_ID, SessionId, SetAttr, SyncAnchor, VolumeId, WorkspaceId, XattrSetFlags,
-    now_unix_ns,
+    AuditAction, AuditOutcome, BranchId, CapabilitySet, CommitId, CommitOutcome, DurabilityMode,
+    FilesystemProvider, FsError, FsResult, HoopaCore, MetaOp, MutationPlan, OperationId,
+    PortabilityProfile, QuotaConfig, ROOT_INODE_ID, SessionId, SetAttr, SharedAuditSink,
+    SharedKeyProvider, SyncAnchor, VolumeId, WorkspaceId, XattrSetFlags, now_unix_ns,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use zeroize::Zeroizing;
 
+use crate::crypto::{PfsCryptoBootstrap, emit_pfs_audit};
 use crate::format::{
-    ImageScope, ImageViewSelector, PfsEntry, PfsEntryKind, PfsHeader, PfsManifest, PfsMetadata,
-    PfsTree, PfsVolumeRecord, PFS_BLOCK_SIZE,
+    ImageScope, ImageViewSelector, PFS_BLOCK_SIZE, PFS_ENCRYPTED_BLOCK_STRIDE, PfsEntry,
+    PfsEntryKind, PfsHeader, PfsManifest, PfsMetadata, PfsTree, PfsVolumeRecord,
 };
 use crate::git_diag::enforce_git_policy;
-use crate::lazy_mount::{open_and_validate_envelope, read_exact_at, resolve_selected_tree};
+use crate::lazy_mount::{
+    open_and_validate_envelope_with_options, read_exact_at, resolve_selected_tree,
+};
 use crate::merkle::MerkleTree;
 use crate::portability::{TargetHostPlatform, ensure_tree_portable};
 
@@ -28,6 +33,12 @@ pub struct ImageInspectReport {
     pub manifest: PfsManifest,
     pub tree_count: usize,
     pub volume_count: usize,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default)]
+    pub unlocked: bool,
+    #[serde(default)]
+    pub crypto_bootstrap: Option<PfsCryptoBootstrap>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,9 +47,15 @@ pub struct ImageVerifyReport {
     pub manifest: PfsManifest,
     pub blocks_verified: usize,
     pub verified_data_bytes: u64,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default)]
+    pub decrypted_verified: bool,
+    #[serde(default)]
+    pub crypto_bootstrap: Option<PfsCryptoBootstrap>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RestoreOptions {
     pub portability: PortabilityProfile,
     pub strict_git: bool,
@@ -47,6 +64,24 @@ pub struct RestoreOptions {
     pub overwrite: bool,
     pub target_volume_id: Option<VolumeId>,
     pub target_branch: Option<String>,
+    pub key_providers: Vec<SharedKeyProvider>,
+    pub audit: Option<SharedAuditSink>,
+}
+
+impl fmt::Debug for RestoreOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RestoreOptions")
+            .field("portability", &self.portability)
+            .field("strict_git", &self.strict_git)
+            .field("selector", &self.selector)
+            .field("target_platform", &self.target_platform)
+            .field("overwrite", &self.overwrite)
+            .field("target_volume_id", &self.target_volume_id)
+            .field("target_branch", &self.target_branch)
+            .field("key_providers_count", &self.key_providers.len())
+            .field("has_audit", &self.audit.is_some())
+            .finish()
+    }
 }
 
 impl Default for RestoreOptions {
@@ -59,6 +94,8 @@ impl Default for RestoreOptions {
             overwrite: false,
             target_volume_id: None,
             target_branch: None,
+            key_providers: Vec::new(),
+            audit: None,
         }
     }
 }
@@ -81,9 +118,14 @@ pub struct DirRestoreReport {
 }
 
 /// Inspects `.pfs` header and manifest metadata without scanning data segments (`INV-026`).
+/// For encrypted `.pfs` images without keys, returns `encrypted: true, unlocked: false` and the
+/// public `PfsCryptoBootstrap` metadata; use [`inspect_image_with_keys`] to unlock and inspect trees.
 pub fn inspect_image(pfs_path: &Path) -> FsResult<ImageInspectReport> {
-    let env = open_and_validate_envelope(pfs_path)?;
+    let env = open_and_validate_envelope_with_options(pfs_path, &[], None, true, "pfs-inspect")?;
     Ok(ImageInspectReport {
+        encrypted: env.header.is_encrypted(),
+        unlocked: env.unlocked,
+        crypto_bootstrap: env.bootstrap,
         header: env.header,
         manifest: env.manifest,
         tree_count: env.metadata.trees.len(),
@@ -91,28 +133,135 @@ pub fn inspect_image(pfs_path: &Path) -> FsResult<ImageInspectReport> {
     })
 }
 
-/// Performs full integrity verification of header, footer, manifest, metadata, and every `64 KiB`
-/// BLAKE3 Merkle block in `Data Segments` (`IMG-010`, `INV-026`, `INV-031`).
+/// Inspects an encrypted (or unencrypted) `.pfs` image using `key_providers` to unlock manifest & metadata.
+pub fn inspect_image_with_keys(
+    pfs_path: &Path,
+    key_providers: &[SharedKeyProvider],
+    audit: Option<SharedAuditSink>,
+) -> FsResult<ImageInspectReport> {
+    let env = open_and_validate_envelope_with_options(
+        pfs_path,
+        key_providers,
+        audit.as_ref(),
+        false,
+        "pfs-inspect",
+    )?;
+    Ok(ImageInspectReport {
+        encrypted: env.header.is_encrypted(),
+        unlocked: env.unlocked,
+        crypto_bootstrap: env.bootstrap,
+        header: env.header,
+        manifest: env.manifest,
+        tree_count: env.metadata.trees.len(),
+        volume_count: env.metadata.volumes.len(),
+    })
+}
+
+/// Performs full integrity verification of header, footer, `PfsCryptoBootstrap` (if encrypted),
+/// `metadata_hash`, and every `64 KiB` BLAKE3 Merkle block in `Data Segments` (`IMG-010`, `INV-026`, `INV-031`).
+/// Works without keys on encrypted `.pfs` images by verifying Merkle proofs over ciphertext blocks.
 pub fn verify_image(pfs_path: &Path) -> FsResult<ImageVerifyReport> {
-    let (report, _) = verify_and_load_data(pfs_path, false)?;
+    let (report, _) =
+        verify_and_load_data_with_options(pfs_path, false, &[], None, true, "pfs-verify")?;
     Ok(report)
 }
 
-fn verify_and_load_data(
+/// Unlocks and verifies an encrypted (or unencrypted) `.pfs` image end-to-end: header, footer,
+/// key slot unlock, `metadata_hash`, AEAD manifest/metadata, ciphertext Merkle proofs (`INV-031`),
+/// and AEAD decryption of every `64 KiB` data block.
+pub fn verify_image_with_keys(
+    pfs_path: &Path,
+    key_providers: &[SharedKeyProvider],
+    audit: Option<SharedAuditSink>,
+) -> FsResult<ImageVerifyReport> {
+    let (report, _) = verify_and_load_data_with_options(
+        pfs_path,
+        false,
+        key_providers,
+        audit.as_ref(),
+        false,
+        "pfs-verify",
+    )?;
+    Ok(report)
+}
+
+fn verify_and_load_data_with_options(
     pfs_path: &Path,
     retain_data: bool,
-) -> FsResult<(ImageVerifyReport, Option<(PfsMetadata, Vec<u8>)>)> {
-    let mut env = open_and_validate_envelope(pfs_path)?;
+    key_providers: &[SharedKeyProvider],
+    audit: Option<&SharedAuditSink>,
+    allow_locked_encrypted: bool,
+    actor: &str,
+) -> FsResult<(ImageVerifyReport, Option<(PfsMetadata, Zeroizing<Vec<u8>>)>)> {
+    let mut env = open_and_validate_envelope_with_options(
+        pfs_path,
+        key_providers,
+        audit,
+        allow_locked_encrypted,
+        actor,
+    )?;
     let expected_blocks = env.header.expected_block_count();
+    let is_encrypted = env.header.is_encrypted();
     let mut data_buf = if retain_data {
-        Vec::with_capacity(env.header.data_len as usize)
+        let cap = env
+            .bootstrap
+            .as_ref()
+            .map(|b| b.plaintext_data_len as usize)
+            .unwrap_or(env.header.data_len as usize);
+        Zeroizing::new(Vec::with_capacity(cap))
     } else {
-        Vec::new()
+        Zeroizing::new(Vec::new())
     };
 
-    if env.header.data_len == 0 {
+    if is_encrypted {
+        let stride = PFS_ENCRYPTED_BLOCK_STRIDE as u64;
+        for blk_idx in 0..expected_blocks {
+            let blk_off = (blk_idx as u64) * stride;
+            let blk_len = (env.header.data_len - blk_off).min(stride) as usize;
+            let raw_off = env.header.data_offset + blk_off;
+            let ct_bytes = read_exact_at(&mut env.file, raw_off, blk_len)?;
+            let proof = env.merkle.proof_for_block(blk_idx)?;
+            if let Err(e) = MerkleTree::verify_block(&ct_bytes, &proof, &env.header.root_hash) {
+                emit_pfs_audit(
+                    audit,
+                    AuditAction::IntegrityTamper,
+                    AuditOutcome::Failed,
+                    actor,
+                    format!("ciphertext merkle verification failed at block {blk_idx}: {e}"),
+                );
+                return Err(e);
+            }
+            if let Some(ref crypto) = env.block_crypto {
+                let pt = match crypto.decrypt_block(&env.header, blk_idx, &ct_bytes) {
+                    Ok(pt) => Zeroizing::new(pt),
+                    Err(e) => {
+                        emit_pfs_audit(
+                            audit,
+                            AuditAction::DecryptionError,
+                            AuditOutcome::Failed,
+                            actor,
+                            format!("block {blk_idx} AEAD decryption failed: {e}"),
+                        );
+                        return Err(e);
+                    }
+                };
+                if retain_data {
+                    data_buf.extend_from_slice(&pt);
+                }
+            }
+        }
+    } else if env.header.data_len == 0 {
         let proof = env.merkle.proof_for_block(0)?;
-        MerkleTree::verify_block(b"", &proof, &env.header.root_hash)?;
+        if let Err(e) = MerkleTree::verify_block(b"", &proof, &env.header.root_hash) {
+            emit_pfs_audit(
+                audit,
+                AuditAction::IntegrityTamper,
+                AuditOutcome::Failed,
+                actor,
+                format!("merkle verification failed at block 0: {e}"),
+            );
+            return Err(e);
+        }
     } else {
         for blk_idx in 0..expected_blocks {
             let blk_off = (blk_idx as u64) * (PFS_BLOCK_SIZE as u64);
@@ -120,18 +269,38 @@ fn verify_and_load_data(
             let raw_off = env.header.data_offset + blk_off;
             let bytes = read_exact_at(&mut env.file, raw_off, blk_len)?;
             let proof = env.merkle.proof_for_block(blk_idx)?;
-            MerkleTree::verify_block(&bytes, &proof, &env.header.root_hash)?;
+            if let Err(e) = MerkleTree::verify_block(&bytes, &proof, &env.header.root_hash) {
+                emit_pfs_audit(
+                    audit,
+                    AuditAction::IntegrityTamper,
+                    AuditOutcome::Failed,
+                    actor,
+                    format!("merkle verification failed at block {blk_idx}: {e}"),
+                );
+                return Err(e);
+            }
             if retain_data {
                 data_buf.extend_from_slice(&bytes);
             }
         }
     }
 
+    let verified_data_bytes = if env.unlocked {
+        env.bootstrap
+            .as_ref()
+            .map(|b| b.plaintext_data_len)
+            .unwrap_or(env.header.data_len)
+    } else {
+        env.header.data_len
+    };
     let report = ImageVerifyReport {
         header: env.header,
         manifest: env.manifest,
         blocks_verified: expected_blocks,
-        verified_data_bytes: env.header.data_len,
+        verified_data_bytes,
+        encrypted: is_encrypted,
+        decrypted_verified: env.unlocked,
+        crypto_bootstrap: env.bootstrap,
     };
     let payload = if retain_data {
         Some((env.metadata, data_buf))
@@ -502,7 +671,14 @@ pub fn restore_to_pool(
     target_core: &HoopaCore,
     opts: &RestoreOptions,
 ) -> FsResult<PoolRestoreReport> {
-    let (verify, payload) = verify_and_load_data(pfs_path, true)?;
+    let (verify, payload) = verify_and_load_data_with_options(
+        pfs_path,
+        true,
+        &opts.key_providers,
+        opts.audit.as_ref(),
+        false,
+        "pfs-restore-pool",
+    )?;
     let (metadata, data_buf) = payload.unwrap();
 
     for tree in &metadata.trees {
@@ -766,7 +942,14 @@ pub fn restore_to_directory(
     target_dir: &Path,
     opts: &RestoreOptions,
 ) -> FsResult<DirRestoreReport> {
-    let (verify, payload) = verify_and_load_data(pfs_path, true)?;
+    let (verify, payload) = verify_and_load_data_with_options(
+        pfs_path,
+        true,
+        &opts.key_providers,
+        opts.audit.as_ref(),
+        false,
+        "pfs-restore-dir",
+    )?;
     let (metadata, data_buf) = payload.unwrap();
     let tree = resolve_selected_tree(&metadata, &opts.selector)?;
 

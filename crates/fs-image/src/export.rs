@@ -1,13 +1,22 @@
 use fs_core::{
-    BranchId, CommitId, FilesystemProvider, FsError, FsResult, HoopaCore, InodeId, InodeMeta,
-    NodeKind, PortabilityProfile, ROOT_INODE_ID, Session, SnapshotId, VolumeId,
-    Workspace, now_unix_ns,
+    AuditAction, AuditOutcome, BranchId, CommitId, EncryptionPolicy, FilesystemProvider, FsError,
+    FsResult, HoopaCore, InodeId, InodeMeta, KeyProvider, KeySlotId, KeySlotMeta, NodeKind,
+    PortabilityProfile, ROOT_INODE_ID, Session, SharedAuditSink, SharedKeyProvider, SnapshotId,
+    VolumeId, Workspace, now_unix_ns,
 };
+use fs_crypto::{KeySlotTable, MasterKey, PassphraseKeyProvider};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use zeroize::Zeroize;
 
+use crate::crypto::{
+    PfsCryptoBootstrap, emit_pfs_audit, read_pfs_header_and_bootstrap,
+    rewrite_pfs_bootstrap_atomic, write_pfs_encrypted_atomic,
+};
 use crate::format::{
     ImageScope, ImageViewSummary, PfsBranchRecord, PfsCommitRecord, PfsEntry, PfsEntryKind,
     PfsExtentSlice, PfsHeader, PfsManifest, PfsMetadata, PfsSnapshotRecord, PfsTree,
@@ -16,11 +25,31 @@ use crate::format::{
 use crate::git_diag::{enforce_git_policy, inspect_git_tree};
 use crate::portability::{TargetHostPlatform, ensure_tree_portable, validate_tree_portability};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ExportOptions {
     pub portability: PortabilityProfile,
     pub strict_git: bool,
     pub now_ns: u64,
+    pub encryption: Option<EncryptionPolicy>,
+    pub key_providers: Vec<SharedKeyProvider>,
+    pub audit: Option<SharedAuditSink>,
+    pub passphrase: Option<String>,
+    pub slot_label: Option<String>,
+}
+
+impl fmt::Debug for ExportOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExportOptions")
+            .field("portability", &self.portability)
+            .field("strict_git", &self.strict_git)
+            .field("now_ns", &self.now_ns)
+            .field("encryption", &self.encryption)
+            .field("key_providers_count", &self.key_providers.len())
+            .field("has_audit", &self.audit.is_some())
+            .field("has_passphrase", &self.passphrase.is_some())
+            .field("slot_label", &self.slot_label)
+            .finish()
+    }
 }
 
 impl Default for ExportOptions {
@@ -29,6 +58,11 @@ impl Default for ExportOptions {
             portability: PortabilityProfile::Portable,
             strict_git: false,
             now_ns: now_unix_ns(),
+            encryption: None,
+            key_providers: Vec::new(),
+            audit: None,
+            passphrase: None,
+            slot_label: None,
         }
     }
 }
@@ -634,7 +668,7 @@ fn finalize_export(
     scope: ImageScope,
     trees: Vec<PfsTree>,
     volumes: Vec<PfsVolumeRecord>,
-    data: DataSegmentBuilder,
+    mut data: DataSegmentBuilder,
     opts: &ExportOptions,
 ) -> FsResult<ExportResult> {
     let mut all_portability_diags = Vec::new();
@@ -704,7 +738,50 @@ fn finalize_export(
         git_report,
     };
     let metadata = PfsMetadata { trees, volumes };
-    let header = write_pfs_atomic(out_pfs, &manifest, &metadata, &data.buf)?;
+    let header = match opts.encryption.as_ref().filter(|p| p.is_encrypted()) {
+        Some(policy) => {
+            let mut providers: Vec<SharedKeyProvider> = Vec::new();
+            let mut labels: Vec<String> = Vec::new();
+            if let Some(ref pass) = opts.passphrase {
+                providers.push(Arc::new(PassphraseKeyProvider::with_kdf(
+                    pass.as_bytes(),
+                    policy.kdf,
+                )));
+                labels.push(
+                    opts.slot_label
+                        .clone()
+                        .unwrap_or_else(|| "passphrase".to_string()),
+                );
+            }
+            for (idx, p) in opts.key_providers.iter().enumerate() {
+                let lbl = if opts.passphrase.is_none() && opts.key_providers.len() == 1 {
+                    opts.slot_label
+                        .clone()
+                        .unwrap_or_else(|| p.provider_name().to_string())
+                } else {
+                    match &opts.slot_label {
+                        Some(base) => format!("{base}-{}", idx + 1),
+                        None => format!("{}-{}", p.provider_name(), idx + 1),
+                    }
+                };
+                providers.push(p.clone());
+                labels.push(lbl);
+            }
+            let res = write_pfs_encrypted_atomic(
+                out_pfs,
+                &manifest,
+                &metadata,
+                &data.buf,
+                policy,
+                &providers,
+                &labels,
+                opts.audit.as_ref(),
+            );
+            data.buf.zeroize();
+            res?
+        }
+        None => write_pfs_atomic(out_pfs, &manifest, &metadata, &data.buf)?,
+    };
 
     let mut d = blake3::Hasher::new();
     d.update(&header.root_hash);
@@ -1044,4 +1121,199 @@ pub fn export_pool(
         data,
         opts,
     )
+}
+
+fn unlock_slot_with_provider(
+    bootstrap: &PfsCryptoBootstrap,
+    provider: &dyn KeyProvider,
+    audit: Option<&SharedAuditSink>,
+    actor: &str,
+) -> FsResult<(KeySlotTable, KeySlotId, MasterKey)> {
+    let table = KeySlotTable::from_slots(bootstrap.slots.clone())?;
+    table.verify_not_empty()?;
+    if !provider.is_available() {
+        let err = FsError::CapabilityUnsupported(format!(
+            "key provider '{}' is unavailable in the current environment",
+            provider.provider_name()
+        ));
+        emit_pfs_audit(
+            audit,
+            AuditAction::KeyUnlock,
+            AuditOutcome::Failed,
+            actor,
+            format!("key slot mutation unlock failed: {err}"),
+        );
+        return Err(err);
+    }
+
+    let mut last_err: Option<FsError> = None;
+    let mut matched: Option<(KeySlotId, MasterKey)> = None;
+    for slot in table.active_slots() {
+        if slot.kind != provider.kind() {
+            continue;
+        }
+        match provider.unwrap_slot(slot) {
+            Ok(mut raw_key) => {
+                let mk = MasterKey::from_bytes(raw_key);
+                raw_key.zeroize();
+                matched = Some((slot.slot_id, mk));
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    if let Some((slot_id, mk)) = matched {
+        return Ok((table, slot_id, mk));
+    }
+
+    let err = last_err.unwrap_or_else(|| {
+        FsError::KeyLocked("no matching active key slot for supplied provider".into())
+    });
+    let outcome = match &err {
+        FsError::PermissionDenied(_) | FsError::KeyLocked(_) | FsError::DecryptionFailed(_) => {
+            AuditOutcome::Denied
+        }
+        _ => AuditOutcome::Failed,
+    };
+    emit_pfs_audit(
+        audit,
+        AuditAction::KeyUnlock,
+        outcome,
+        actor,
+        format!("key slot unlock failed: {err}"),
+    );
+    Err(err)
+}
+
+/// Rotates an encrypted `.pfs` image's matching `KeySlot` to `new_provider` and revokes the
+/// old slot without decrypting or re-encrypting manifest, metadata, or `64 KiB` data blocks.
+pub fn rotate_pfs_key_slots(
+    pfs_path: &Path,
+    old_provider: &dyn KeyProvider,
+    new_provider: &dyn KeyProvider,
+    new_label: impl Into<String>,
+    audit: Option<SharedAuditSink>,
+) -> FsResult<Vec<KeySlotMeta>> {
+    let (_file, _len, header, mut bootstrap) = read_pfs_header_and_bootstrap(pfs_path)?;
+    let (mut table, old_slot_id, master_key) =
+        unlock_slot_with_provider(&bootstrap, old_provider, audit.as_ref(), "pfs-key-rotate")?;
+
+    let new_label_str = new_label.into();
+    let new_slot = match table.rotate_slot(
+        old_slot_id,
+        new_provider,
+        new_label_str.clone(),
+        bootstrap.key_epoch,
+        &master_key,
+        now_unix_ns(),
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            emit_pfs_audit(
+                audit.as_ref(),
+                AuditAction::KeyRotate,
+                AuditOutcome::Failed,
+                "pfs-key-rotate",
+                format!("failed rotating slot {old_slot_id}: {e}"),
+            );
+            return Err(e);
+        }
+    };
+
+    bootstrap.slots = table.slots().to_vec();
+    rewrite_pfs_bootstrap_atomic(pfs_path, &header, &bootstrap)?;
+
+    emit_pfs_audit(
+        audit.as_ref(),
+        AuditAction::KeyRotate,
+        AuditOutcome::Success,
+        "pfs-key-rotate",
+        format!(
+            "rotated slot {} -> slot {} ('{}') without bulk re-encryption",
+            old_slot_id, new_slot.slot_id, new_label_str
+        ),
+    );
+    Ok(bootstrap.slots)
+}
+
+/// Adds a new `KeySlot` wrapping the existing `.pfs` Master Key using `auth_provider` without bulk re-encryption.
+pub fn add_pfs_key_slot(
+    pfs_path: &Path,
+    auth_provider: &dyn KeyProvider,
+    new_provider: &dyn KeyProvider,
+    new_label: impl Into<String>,
+    audit: Option<SharedAuditSink>,
+) -> FsResult<Vec<KeySlotMeta>> {
+    let (_file, _len, header, mut bootstrap) = read_pfs_header_and_bootstrap(pfs_path)?;
+    let (mut table, auth_slot_id, master_key) =
+        unlock_slot_with_provider(&bootstrap, auth_provider, audit.as_ref(), "pfs-key-add")?;
+
+    let new_label_str = new_label.into();
+    let new_slot = table.add_slot(
+        new_provider,
+        new_label_str.clone(),
+        bootstrap.key_epoch,
+        &master_key,
+        now_unix_ns(),
+    )?;
+    bootstrap.slots = table.slots().to_vec();
+    rewrite_pfs_bootstrap_atomic(pfs_path, &header, &bootstrap)?;
+
+    emit_pfs_audit(
+        audit.as_ref(),
+        AuditAction::KeyRotate,
+        AuditOutcome::Success,
+        "pfs-key-add",
+        format!(
+            "added slot {} ('{}') authorized by slot {}",
+            new_slot.slot_id, new_label_str, auth_slot_id
+        ),
+    );
+    Ok(bootstrap.slots)
+}
+
+/// Revokes `revoke_slot_id` in an encrypted `.pfs` image after authenticating via `auth_provider`.
+/// Refuses to revoke the last remaining active slot.
+pub fn revoke_pfs_key_slot(
+    pfs_path: &Path,
+    auth_provider: &dyn KeyProvider,
+    revoke_slot_id: KeySlotId,
+    audit: Option<SharedAuditSink>,
+) -> FsResult<Vec<KeySlotMeta>> {
+    let (_file, _len, header, mut bootstrap) = read_pfs_header_and_bootstrap(pfs_path)?;
+    let (mut table, _auth_slot_id, _master_key) =
+        unlock_slot_with_provider(&bootstrap, auth_provider, audit.as_ref(), "pfs-key-revoke")?;
+
+    let remaining_active = table
+        .active_slots()
+        .into_iter()
+        .filter(|s| s.slot_id != revoke_slot_id)
+        .count();
+    if remaining_active == 0 {
+        emit_pfs_audit(
+            audit.as_ref(),
+            AuditAction::KeyRevoke,
+            AuditOutcome::Denied,
+            "pfs-key-revoke",
+            format!("refused to revoke last active key slot {revoke_slot_id}"),
+        );
+        return Err(FsError::InvalidArgument(
+            "cannot revoke the last active key slot on an encrypted .pfs image".into(),
+        ));
+    }
+
+    table.revoke_slot(revoke_slot_id)?;
+    bootstrap.slots = table.slots().to_vec();
+    rewrite_pfs_bootstrap_atomic(pfs_path, &header, &bootstrap)?;
+
+    emit_pfs_audit(
+        audit.as_ref(),
+        AuditAction::KeyRevoke,
+        AuditOutcome::Success,
+        "pfs-key-revoke",
+        format!("revoked key slot {revoke_slot_id}"),
+    );
+    Ok(bootstrap.slots)
 }

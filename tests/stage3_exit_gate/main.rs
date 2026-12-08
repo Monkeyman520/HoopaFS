@@ -575,6 +575,7 @@ fn stage3_inv_018_multi_git_workspace_carry_restore_and_external_diagnostics() {
             portability: PortabilityProfile::Portable,
             strict_git: false,
             now_ns: 100,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -634,6 +635,7 @@ fn stage3_inv_018_multi_git_workspace_carry_restore_and_external_diagnostics() {
             portability: PortabilityProfile::Portable,
             strict_git: false,
             now_ns: 101,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -661,6 +663,7 @@ fn stage3_inv_018_multi_git_workspace_carry_restore_and_external_diagnostics() {
                 portability: PortabilityProfile::Portable,
                 strict_git: true,
                 now_ns: 102,
+                ..Default::default()
             },
         ),
         Err(FsError::PortabilityViolation(_))

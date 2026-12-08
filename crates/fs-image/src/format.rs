@@ -23,8 +23,18 @@ pub const FEATURE_P1_COMPRESSED: u64 = 1 << 1;
 pub const FEATURE_P1_ENCRYPTED: u64 = 1 << 2;
 pub const FEATURE_P1_INCREMENTAL: u64 = 1 << 3;
 
-pub const KNOWN_INCOMPAT_FEATURES: u64 = FEATURE_MERKLE_BLAKE3;
+pub const KNOWN_INCOMPAT_FEATURES: u64 = FEATURE_MERKLE_BLAKE3 | FEATURE_P1_ENCRYPTED;
 pub const KNOWN_RO_COMPAT_FEATURES: u64 = 0;
+
+pub const CRYPTO_FLAG_NONE: u32 = 0;
+pub const CRYPTO_FLAG_FULL_ENCRYPTION: u32 = 1 << 0;
+pub const KNOWN_CRYPTO_BOOTSTRAP_FLAGS: u32 = CRYPTO_FLAG_FULL_ENCRYPTION;
+pub const PFS_CRYPTO_BOOTSTRAP_VERSION: u32 = 1;
+pub const PFS_CRYPTO_BOOTSTRAP_MAGIC: [u8; 4] = *b"PFSC";
+pub const PFS_CRYPTO_BOOTSTRAP_HEADER_LEN: usize = 8;
+pub const MAX_CRYPTO_BOOTSTRAP_LEN: usize = 16 * 1024 * 1024;
+pub const PFS_AEAD_TAG_LEN: usize = fs_crypto::AEAD_TAG_LEN;
+pub const PFS_ENCRYPTED_BLOCK_STRIDE: usize = PFS_BLOCK_SIZE + PFS_AEAD_TAG_LEN;
 
 pub const MAX_MANIFEST_LEN: u64 = 64 * 1024 * 1024;
 pub const MAX_METADATA_LEN: u64 = 256 * 1024 * 1024;
@@ -156,7 +166,23 @@ impl PfsHeader {
                 "missing required FEATURE_MERKLE_BLAKE3 flag".into(),
             ));
         }
-        if self.crypto_bootstrap_flags != 0 {
+        if self.is_encrypted() {
+            let unknown_crypto = self.crypto_bootstrap_flags & !KNOWN_CRYPTO_BOOTSTRAP_FLAGS;
+            if unknown_crypto != 0 || (self.crypto_bootstrap_flags & CRYPTO_FLAG_FULL_ENCRYPTION) == 0
+            {
+                return Err(FsError::IncompatibleFormat(format!(
+                    "unsupported crypto_bootstrap_flags 0x{:08x}",
+                    self.crypto_bootstrap_flags
+                )));
+            }
+            let min_manifest_off = (PFS_HEADER_SIZE + PFS_CRYPTO_BOOTSTRAP_HEADER_LEN) as u64;
+            if self.manifest_offset < min_manifest_off {
+                return Err(FsError::CorruptionDetected(
+                    "encrypted pfs missing crypto bootstrap region".into(),
+                ));
+            }
+            infer_plaintext_data_len(self.data_len)?;
+        } else if self.crypto_bootstrap_flags != 0 {
             return Err(FsError::IncompatibleFormat(format!(
                 "unsupported crypto_bootstrap_flags {}",
                 self.crypto_bootstrap_flags
@@ -226,13 +252,70 @@ impl PfsHeader {
             .ok_or_else(|| FsError::CorruptionDetected("footer offset overflow".into()))
     }
 
+    pub fn is_encrypted(&self) -> bool {
+        (self.incompat_features & FEATURE_P1_ENCRYPTED) != 0
+    }
+
     pub fn expected_block_count(&self) -> usize {
-        if self.data_len == 0 {
+        if self.is_encrypted() {
+            if self.data_len <= PFS_AEAD_TAG_LEN as u64 {
+                1
+            } else {
+                self.data_len.div_ceil(PFS_ENCRYPTED_BLOCK_STRIDE as u64) as usize
+            }
+        } else if self.data_len == 0 {
             1
         } else {
             self.data_len.div_ceil(PFS_BLOCK_SIZE as u64) as usize
         }
     }
+}
+
+/// Computes the exact on-disk ciphertext `data_len` corresponding to `plaintext_len`.
+pub fn expected_encrypted_data_len(plaintext_len: u64) -> FsResult<u64> {
+    if plaintext_len == 0 {
+        return Ok(PFS_AEAD_TAG_LEN as u64);
+    }
+    let blocks = plaintext_len.div_ceil(PFS_BLOCK_SIZE as u64);
+    let tag_bytes = blocks
+        .checked_mul(PFS_AEAD_TAG_LEN as u64)
+        .ok_or_else(|| FsError::CorruptionDetected("encrypted data length overflow".into()))?;
+    plaintext_len
+        .checked_add(tag_bytes)
+        .ok_or_else(|| FsError::CorruptionDetected("encrypted data length overflow".into()))
+}
+
+/// Validates an encrypted `.pfs` `data_len` and returns the corresponding `plaintext_data_len`.
+pub fn infer_plaintext_data_len(encrypted_data_len: u64) -> FsResult<u64> {
+    if encrypted_data_len < PFS_AEAD_TAG_LEN as u64 {
+        return Err(FsError::CorruptionDetected(format!(
+            "encrypted data_len {} smaller than AEAD tag ({})",
+            encrypted_data_len, PFS_AEAD_TAG_LEN
+        )));
+    }
+    if encrypted_data_len == PFS_AEAD_TAG_LEN as u64 {
+        return Ok(0);
+    }
+    let stride = PFS_ENCRYPTED_BLOCK_STRIDE as u64;
+    let full_blocks = encrypted_data_len / stride;
+    let rem = encrypted_data_len % stride;
+    if rem != 0 && rem <= PFS_AEAD_TAG_LEN as u64 {
+        return Err(FsError::CorruptionDetected(format!(
+            "invalid encrypted data_len {} block remainder {}",
+            encrypted_data_len, rem
+        )));
+    }
+    let num_blocks = if rem == 0 {
+        full_blocks
+    } else {
+        full_blocks + 1
+    };
+    let tag_bytes = num_blocks
+        .checked_mul(PFS_AEAD_TAG_LEN as u64)
+        .ok_or_else(|| FsError::CorruptionDetected("encrypted tag length overflow".into()))?;
+    encrypted_data_len
+        .checked_sub(tag_bytes)
+        .ok_or_else(|| FsError::CorruptionDetected("encrypted data_len underflow".into()))
 }
 
 /// Fixed 72-byte `.pfs` integrity footer.

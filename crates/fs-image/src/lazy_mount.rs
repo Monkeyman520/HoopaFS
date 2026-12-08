@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use fs_core::{
-    Dentry, FrozenLower, FsError, FsResult, InodeId, LowerNodeMeta, LowerOrigin, NodeKind,
-    ROOT_INODE_ID,
+    AuditAction, AuditOutcome, Dentry, FrozenLower, FsError, FsResult, InodeId, LowerNodeMeta,
+    LowerOrigin, MAGIC_PFS_FOOTER, NodeKind, ROOT_INODE_ID, SharedAuditSink, SharedKeyProvider,
 };
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -10,12 +10,16 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::crypto::{
+    PfsBlockCrypto, PfsCryptoBootstrap, decrypt_pfs_manifest, decrypt_pfs_metadata, emit_pfs_audit,
+    redacted_encrypted_manifest, unlock_pfs_master_key,
+};
 use crate::format::{
-    PFS_BLOCK_SIZE, PFS_FOOTER_SIZE, PFS_HEADER_SIZE, PfsEntry, PfsEntryKind, PfsExtentSlice,
-    PfsFooter, PfsHeader, PfsManifest, PfsMetadata, PfsTree, validate_pfs_metadata,
+    PFS_BLOCK_SIZE, PFS_ENCRYPTED_BLOCK_STRIDE, PFS_FOOTER_SIZE, PFS_HEADER_SIZE, PfsEntry,
+    PfsEntryKind, PfsExtentSlice, PfsFooter, PfsHeader, PfsManifest, PfsMetadata, PfsTree,
+    validate_pfs_metadata,
 };
 use crate::merkle::MerkleTree;
-use fs_core::MAGIC_PFS_FOOTER;
 
 pub const DEFAULT_LAZY_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -87,17 +91,26 @@ impl BlockCache {
             }
         }
     }
+
+    fn clear(&mut self) {
+        self.blocks.clear();
+        self.order.clear();
+        self.cached_bytes = 0;
+    }
 }
 
 /// Read-only `FrozenLower` backed by a `.pfs` v1 portable image (`ADR-0006`, `ADR-0013`, `INV-026`, `INV-031`).
 /// Opens ONLY header, footer, manifest, metadata, and Merkle index at mount time (`data_bytes_read == 0`),
-/// verifying touched `64 KiB` blocks on demand in $O(\log N)$ against `header.root_hash`.
+/// verifying touched `64 KiB` blocks on demand in $O(\log N)$ against `header.root_hash`
+/// (and AEAD-decrypting per block when `FEATURE_P1_ENCRYPTED` is enabled).
 pub struct PortableImageLower {
     file: Mutex<File>,
     header: PfsHeader,
     manifest: PfsManifest,
     selected_tree: PfsTree,
     merkle: MerkleTree,
+    block_crypto: Option<PfsBlockCrypto>,
+    audit: Option<SharedAuditSink>,
     image_digest: [u8; 32],
     origin: LowerOrigin,
     nodes: HashMap<InodeId, IndexedNode>,
@@ -108,9 +121,15 @@ pub struct PortableImageLower {
     cache_misses: AtomicU64,
 }
 
+impl Drop for PortableImageLower {
+    fn drop(&mut self) {
+        self.cache.lock().clear();
+    }
+}
+
 impl PortableImageLower {
     pub fn open(pfs_path: &Path, selector: ImageViewSelector) -> FsResult<Self> {
-        Self::open_with_cache_bytes(pfs_path, selector, DEFAULT_LAZY_CACHE_BYTES)
+        Self::open_with_keys(pfs_path, selector, DEFAULT_LAZY_CACHE_BYTES, &[], None)
     }
 
     pub fn open_with_cache_bytes(
@@ -118,12 +137,44 @@ impl PortableImageLower {
         selector: ImageViewSelector,
         max_cache_bytes: usize,
     ) -> FsResult<Self> {
-        let env = open_and_validate_envelope(pfs_path)?;
+        Self::open_with_keys(pfs_path, selector, max_cache_bytes, &[], None)
+    }
+
+    pub fn open_encrypted(
+        pfs_path: &Path,
+        selector: ImageViewSelector,
+        key_providers: Vec<SharedKeyProvider>,
+        audit: Option<SharedAuditSink>,
+    ) -> FsResult<Self> {
+        Self::open_with_keys(
+            pfs_path,
+            selector,
+            DEFAULT_LAZY_CACHE_BYTES,
+            &key_providers,
+            audit,
+        )
+    }
+
+    pub fn open_with_keys(
+        pfs_path: &Path,
+        selector: ImageViewSelector,
+        max_cache_bytes: usize,
+        key_providers: &[SharedKeyProvider],
+        audit: Option<SharedAuditSink>,
+    ) -> FsResult<Self> {
+        let env = open_and_validate_envelope_with_options(
+            pfs_path,
+            key_providers,
+            audit.as_ref(),
+            false,
+            "pfs-lazy-mount",
+        )?;
         let f = env.file;
         let header = env.header;
         let manifest = env.manifest;
         let metadata = env.metadata;
         let merkle = env.merkle;
+        let block_crypto = env.block_crypto;
 
         let selected_tree = resolve_selected_tree(&metadata, &selector)?;
         let nodes = build_inode_index(&selected_tree, manifest.created_ns)?;
@@ -140,6 +191,8 @@ impl PortableImageLower {
             manifest,
             selected_tree,
             merkle,
+            block_crypto,
+            audit,
             image_digest,
             origin: LowerOrigin::PortableImage { image_digest },
             nodes,
@@ -149,6 +202,10 @@ impl PortableImageLower {
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
         })
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.header.is_encrypted()
     }
 
     pub fn image_digest(&self) -> [u8; 32] {
@@ -186,8 +243,13 @@ impl PortableImageLower {
         }
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
 
+        let block_stride = if self.block_crypto.is_some() {
+            PFS_ENCRYPTED_BLOCK_STRIDE as u64
+        } else {
+            PFS_BLOCK_SIZE as u64
+        };
         let blk_off = (blk_idx as u64)
-            .checked_mul(PFS_BLOCK_SIZE as u64)
+            .checked_mul(block_stride)
             .ok_or_else(|| FsError::CorruptionDetected("block offset overflow".into()))?;
         if blk_off >= self.header.data_len {
             return Err(FsError::InvalidArgument(format!(
@@ -195,7 +257,7 @@ impl PortableImageLower {
                 self.header.data_len
             )));
         }
-        let read_len = (PFS_BLOCK_SIZE as u64).min(self.header.data_len - blk_off) as usize;
+        let read_len = block_stride.min(self.header.data_len - blk_off) as usize;
         let abs_offset = self
             .header
             .data_offset
@@ -211,9 +273,36 @@ impl PortableImageLower {
         self.block_verifications.fetch_add(1, Ordering::Relaxed);
 
         let proof = self.merkle.proof_for_block(blk_idx)?;
-        MerkleTree::verify_block(&raw_buf, &proof, &self.header.root_hash)?;
+        if let Err(e) = MerkleTree::verify_block(&raw_buf, &proof, &self.header.root_hash) {
+            emit_pfs_audit(
+                self.audit.as_ref(),
+                AuditAction::IntegrityTamper,
+                AuditOutcome::Failed,
+                "pfs-lazy-mount",
+                format!("merkle verification failed at block {blk_idx}: {e}"),
+            );
+            return Err(e);
+        }
 
-        let bytes = Bytes::from(raw_buf);
+        let plain_buf = if let Some(ref crypto) = self.block_crypto {
+            match crypto.decrypt_block(&self.header, blk_idx, &raw_buf) {
+                Ok(pt) => pt,
+                Err(e) => {
+                    emit_pfs_audit(
+                        self.audit.as_ref(),
+                        AuditAction::DecryptionError,
+                        AuditOutcome::Failed,
+                        "pfs-lazy-mount",
+                        format!("block {blk_idx} AEAD decryption failed: {e}"),
+                    );
+                    return Err(e);
+                }
+            }
+        } else {
+            raw_buf
+        };
+
+        let bytes = Bytes::from(plain_buf);
         self.cache.lock().insert(blk_idx, bytes.clone());
         Ok(bytes)
     }
@@ -327,14 +416,23 @@ pub use crate::format::ImageViewSelector;
 pub(crate) struct PfsEnvelope {
     pub file: File,
     pub header: PfsHeader,
+    pub bootstrap: Option<PfsCryptoBootstrap>,
     pub manifest: PfsManifest,
     pub metadata: PfsMetadata,
     pub merkle: MerkleTree,
+    pub block_crypto: Option<PfsBlockCrypto>,
+    pub unlocked: bool,
 }
 
-/// Opens and validates ONLY Header, Footer, Manifest, Metadata, and Merkle tree structure
-/// without touching any data-segment payload bytes (`INV-026`).
-pub(crate) fn open_and_validate_envelope(pfs_path: &Path) -> FsResult<PfsEnvelope> {
+/// Opens and validates ONLY Header, Footer, CryptoBootstrap, Manifest, Metadata, and Merkle tree
+/// structure without touching any data-segment payload bytes (`INV-026`).
+pub(crate) fn open_and_validate_envelope_with_options(
+    pfs_path: &Path,
+    key_providers: &[SharedKeyProvider],
+    audit: Option<&SharedAuditSink>,
+    allow_locked_encrypted: bool,
+    actor: &str,
+) -> FsResult<PfsEnvelope> {
     let mut f = File::open(pfs_path).map_err(|e| FsError::Io(e.to_string()))?;
     let file_len = f
         .metadata()
@@ -350,57 +448,164 @@ pub(crate) fn open_and_validate_envelope(pfs_path: &Path) -> FsResult<PfsEnvelop
     let mut hdr_buf = [0u8; PFS_HEADER_SIZE];
     f.read_exact(&mut hdr_buf)
         .map_err(|e| FsError::Io(e.to_string()))?;
-    let header = PfsHeader::from_bytes(&hdr_buf)?;
+    let header = PfsHeader::from_bytes(&hdr_buf).inspect_err(|e| {
+        emit_pfs_audit(
+            audit,
+            AuditAction::IntegrityTamper,
+            AuditOutcome::Failed,
+            actor,
+            format!("header CRC/parse error: {e}"),
+        );
+    })?;
     header.validate(file_len)?;
 
     let footer_offset = header.footer_offset()?;
     let footer_bytes = read_exact_at(&mut f, footer_offset, PFS_FOOTER_SIZE)?;
     let footer = PfsFooter::from_bytes(&footer_bytes)?;
     if footer.magic != MAGIC_PFS_FOOTER {
+        emit_pfs_audit(
+            audit,
+            AuditAction::IntegrityTamper,
+            AuditOutcome::Failed,
+            actor,
+            "pfs footer magic mismatch",
+        );
         return Err(FsError::CorruptionDetected("pfs footer magic mismatch".into()));
     }
     if footer.root_hash != header.root_hash {
+        emit_pfs_audit(
+            audit,
+            AuditAction::IntegrityTamper,
+            AuditOutcome::Failed,
+            actor,
+            "pfs footer root_hash mismatch",
+        );
         return Err(FsError::CorruptionDetected(
             "pfs footer root_hash mismatch".into(),
         ));
     }
     if footer.metadata_hash != header.metadata_hash {
+        emit_pfs_audit(
+            audit,
+            AuditAction::IntegrityTamper,
+            AuditOutcome::Failed,
+            actor,
+            "pfs footer metadata_hash mismatch",
+        );
         return Err(FsError::CorruptionDetected(
             "pfs footer metadata_hash mismatch".into(),
         ));
     }
-
-    let manifest_len = usize::try_from(header.manifest_len)
-        .map_err(|_| FsError::CorruptionDetected("manifest_len overflow".into()))?;
-    let manifest_bytes = read_exact_at(&mut f, header.manifest_offset, manifest_len)?;
-    let manifest: PfsManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|e| FsError::CorruptionDetected(format!("invalid pfs manifest: {e}")))?;
-
-    let metadata_len = usize::try_from(header.metadata_len)
-        .map_err(|_| FsError::CorruptionDetected("metadata_len overflow".into()))?;
-    let metadata_bytes = read_exact_at(&mut f, header.metadata_offset, metadata_len)?;
-    if *blake3::hash(&metadata_bytes).as_bytes() != header.metadata_hash {
-        return Err(FsError::CorruptionDetected(
-            "pfs metadata hash mismatch".into(),
-        ));
-    }
-    let metadata: PfsMetadata = serde_json::from_slice(&metadata_bytes)
-        .map_err(|e| FsError::CorruptionDetected(format!("invalid pfs metadata: {e}")))?;
-    validate_pfs_metadata(&metadata, header.data_len)?;
 
     let merkle_len = usize::try_from(header.merkle_len)
         .map_err(|_| FsError::CorruptionDetected("merkle_len overflow".into()))?;
     let merkle_bytes = read_exact_at(&mut f, header.merkle_offset, merkle_len)?;
     let merkle: MerkleTree = serde_json::from_slice(&merkle_bytes)
         .map_err(|e| FsError::CorruptionDetected(format!("invalid pfs merkle tree: {e}")))?;
-    merkle.validate_structure(header.expected_block_count(), &header.root_hash)?;
+    if let Err(e) = merkle.validate_structure(header.expected_block_count(), &header.root_hash) {
+        emit_pfs_audit(
+            audit,
+            AuditAction::IntegrityTamper,
+            AuditOutcome::Failed,
+            actor,
+            format!("merkle tree structure validation failed: {e}"),
+        );
+        return Err(e);
+    }
+
+    let metadata_len = usize::try_from(header.metadata_len)
+        .map_err(|_| FsError::CorruptionDetected("metadata_len overflow".into()))?;
+    let raw_metadata_bytes = read_exact_at(&mut f, header.metadata_offset, metadata_len)?;
+    if *blake3::hash(&raw_metadata_bytes).as_bytes() != header.metadata_hash {
+        emit_pfs_audit(
+            audit,
+            AuditAction::IntegrityTamper,
+            AuditOutcome::Failed,
+            actor,
+            "pfs metadata_hash mismatch before decryption",
+        );
+        return Err(FsError::CorruptionDetected(
+            "pfs metadata hash mismatch".into(),
+        ));
+    }
+
+    if !header.is_encrypted() {
+        let manifest_len = usize::try_from(header.manifest_len)
+            .map_err(|_| FsError::CorruptionDetected("manifest_len overflow".into()))?;
+        let manifest_bytes = read_exact_at(&mut f, header.manifest_offset, manifest_len)?;
+        let manifest: PfsManifest = serde_json::from_slice(&manifest_bytes)
+            .map_err(|e| FsError::CorruptionDetected(format!("invalid pfs manifest: {e}")))?;
+        let metadata: PfsMetadata = serde_json::from_slice(&raw_metadata_bytes)
+            .map_err(|e| FsError::CorruptionDetected(format!("invalid pfs metadata: {e}")))?;
+        validate_pfs_metadata(&metadata, header.data_len)?;
+
+        return Ok(PfsEnvelope {
+            file: f,
+            header,
+            bootstrap: None,
+            manifest,
+            metadata,
+            merkle,
+            block_crypto: None,
+            unlocked: true,
+        });
+    }
+
+    let bootstrap_len = usize::try_from(header.manifest_offset - PFS_HEADER_SIZE as u64)
+        .map_err(|_| FsError::CorruptionDetected("bootstrap_len overflow".into()))?;
+    let boot_buf = read_exact_at(&mut f, PFS_HEADER_SIZE as u64, bootstrap_len)?;
+    let bootstrap = PfsCryptoBootstrap::decode(&boot_buf, &header)?;
+
+    if allow_locked_encrypted && key_providers.is_empty() {
+        let redacted = redacted_encrypted_manifest(&header, bootstrap.plaintext_data_len);
+        return Ok(PfsEnvelope {
+            file: f,
+            header,
+            bootstrap: Some(bootstrap),
+            manifest: redacted,
+            metadata: PfsMetadata {
+                trees: Vec::new(),
+                volumes: Vec::new(),
+            },
+            merkle,
+            block_crypto: None,
+            unlocked: false,
+        });
+    }
+
+    let (_slot_id, master_key) =
+        unlock_pfs_master_key(&bootstrap, key_providers, audit, actor)?;
+    let manifest_len = usize::try_from(header.manifest_len)
+        .map_err(|_| FsError::CorruptionDetected("manifest_len overflow".into()))?;
+    let enc_manifest_bytes = read_exact_at(&mut f, header.manifest_offset, manifest_len)?;
+    let manifest = decrypt_pfs_manifest(
+        &header,
+        &bootstrap,
+        &master_key,
+        &enc_manifest_bytes,
+        audit,
+        actor,
+    )?;
+    let metadata = decrypt_pfs_metadata(
+        &header,
+        &bootstrap,
+        &master_key,
+        &raw_metadata_bytes,
+        audit,
+        actor,
+    )?;
+    validate_pfs_metadata(&metadata, bootstrap.plaintext_data_len)?;
+    let block_crypto = PfsBlockCrypto::from_master_key(&bootstrap, &master_key);
 
     Ok(PfsEnvelope {
         file: f,
         header,
+        bootstrap: Some(bootstrap),
         manifest,
         metadata,
         merkle,
+        block_crypto: Some(block_crypto),
+        unlocked: true,
     })
 }
 

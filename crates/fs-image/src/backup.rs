@@ -1,17 +1,20 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use fs_core::{
-    DurabilityMode, FilesystemProfile, FsError, FsResult, HoopaCore, LayoutConfig, MAGIC_BACKUP,
-    PACK_SEGMENT_SIZE_DEFAULT, PoolId, PoolReservesConfig, now_unix_ns,
+    AuditAction, AuditOutcome, DurabilityMode, EncryptionPolicy, FilesystemProfile, FsError,
+    FsResult, HoopaCore, LayoutConfig, MAGIC_BACKUP, PACK_SEGMENT_SIZE_DEFAULT, PoolId,
+    PoolReservesConfig, SharedAuditSink, now_unix_ns,
 };
 use fs_storage::{
     MetadataBackendKind, PoolLock, PoolOpenOptions, StorageBackendKind, open_pool,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::crypto::emit_pfs_audit;
 use crate::format::{validate_pfs_path, write_file_atomic};
 
 pub const BACKUP_FORMAT_VERSION: u32 = 1;
@@ -60,6 +63,27 @@ pub struct BackupManifest {
     pub durable_revision: u64,
     pub created_ns: u64,
     pub artifacts: Vec<BackupArtifactEntry>,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default)]
+    pub encryption: Option<EncryptionPolicy>,
+}
+
+#[derive(Clone, Default)]
+pub struct BackupOptions {
+    pub overwrite: bool,
+    pub encryption: Option<EncryptionPolicy>,
+    pub audit: Option<SharedAuditSink>,
+}
+
+impl fmt::Debug for BackupOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackupOptions")
+            .field("overwrite", &self.overwrite)
+            .field("encryption", &self.encryption)
+            .field("has_audit", &self.audit.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,9 +567,30 @@ pub fn create_native_backup_overwrite(
     active_core: Option<&HoopaCore>,
     overwrite: bool,
 ) -> FsResult<BackupManifest> {
+    create_native_backup_with_options(
+        pool_path,
+        layout,
+        backup_dir,
+        active_core,
+        &BackupOptions {
+            overwrite,
+            ..Default::default()
+        },
+    )
+}
+
+/// Creates a crash-consistent native backup in `backup_dir` preserving encryption status metadata
+/// without decrypting or staging plaintext artifacts on disk.
+pub fn create_native_backup_with_options(
+    pool_path: &Path,
+    layout: BackupLayoutKind,
+    backup_dir: &Path,
+    active_core: Option<&HoopaCore>,
+    opts: &BackupOptions,
+) -> FsResult<BackupManifest> {
     validate_pool_exists(pool_path, layout)?;
 
-    if !overwrite {
+    if !opts.overwrite {
         if backup_dir.join(BACKUP_MANIFEST_FILE).exists() {
             return Err(FsError::AlreadyExists);
         }
@@ -556,19 +601,22 @@ pub fn create_native_backup_overwrite(
         }
     }
 
-    let (pool_id, durable_revision, _held_lock) = if let Some(core) = active_core {
-        core.blob().sync_staged()?;
-        core.meta().sync_durable()?;
-        (
-            core.meta().pool_id(),
-            core.meta().durable_revision(),
-            None::<PoolLock>,
-        )
-    } else {
-        // Open briefly to flush & recover metadata/revision under PoolLock, then drop before
-        // taking a pure PoolLock so redb OS locks on Windows are released prior to file copy.
-        let (pid, rev) = {
-            let opened = open_pool(
+    let (pool_id, durable_revision, detected_encrypted, _held_lock) =
+        if let Some(core) = active_core {
+            core.blob().sync_staged()?;
+            core.meta().sync_durable()?;
+            (
+                core.meta().pool_id(),
+                core.meta().durable_revision(),
+                core.meta().capabilities().supports_full_encryption,
+                None::<PoolLock>,
+            )
+        } else {
+            // Open briefly to flush & recover metadata/revision under PoolLock, then drop before
+            // taking a pure PoolLock so redb OS locks on Windows are released prior to file copy.
+            // If an encrypted single-file/live pool returns `KeyLocked`, back up its raw ciphertext
+            // directly under `PoolLock` while preserving `encrypted = true`.
+            match open_pool(
                 storage_kind_for(pool_path, layout),
                 PoolOpenOptions {
                     pool_id: PoolId(1),
@@ -578,14 +626,33 @@ pub fn create_native_backup_overwrite(
                     layout: LayoutConfig::default(),
                     l1_cache_bytes: 1024 * 1024,
                 },
-            )?;
-            opened.blob().sync_staged()?;
-            opened.meta().sync_durable()?;
-            (opened.meta().pool_id(), opened.meta().durable_revision())
+            ) {
+                Ok(opened) => {
+                    opened.blob().sync_staged()?;
+                    opened.meta().sync_durable()?;
+                    let pid = opened.meta().pool_id();
+                    let rev = opened.meta().durable_revision();
+                    let enc = opened.meta().capabilities().supports_full_encryption;
+                    drop(opened);
+                    let lock = PoolLock::acquire(&lock_path_for(pool_path, layout))?;
+                    (pid, rev, enc, Some(lock))
+                }
+                Err(FsError::KeyLocked(_)) => {
+                    let lock = PoolLock::acquire(&lock_path_for(pool_path, layout))?;
+                    (PoolId(1), 0, true, Some(lock))
+                }
+                Err(e) => return Err(e),
+            }
         };
-        let lock = PoolLock::acquire(&lock_path_for(pool_path, layout))?;
-        (pid, rev, Some(lock))
-    };
+
+    let encryption = opts.encryption.clone().or_else(|| {
+        if detected_encrypted {
+            Some(EncryptionPolicy::full_default())
+        } else {
+            None
+        }
+    });
+    let encrypted = detected_encrypted || encryption.as_ref().is_some_and(|p| p.is_encrypted());
 
     let sources = collect_pool_artifacts(pool_path, layout)?;
     if sources.is_empty() {
@@ -621,6 +688,8 @@ pub fn create_native_backup_overwrite(
             durable_revision,
             created_ns: now_unix_ns(),
             artifacts,
+            encrypted,
+            encryption,
         };
         validate_manifest(&manifest)?;
 
@@ -631,7 +700,18 @@ pub fn create_native_backup_overwrite(
                 .map_err(|e| FsError::Io(e.to_string()))
         })?;
 
-        swap_directory_atomic(&staged_dir, backup_dir, overwrite)?;
+        swap_directory_atomic(&staged_dir, backup_dir, opts.overwrite)?;
+        emit_pfs_audit(
+            opts.audit.as_ref(),
+            AuditAction::KeyUnlock,
+            AuditOutcome::Success,
+            "native-backup",
+            format!(
+                "created native backup (layout={:?}, encrypted={encrypted}, artifacts={})",
+                layout,
+                manifest.artifacts.len()
+            ),
+        );
         Ok(manifest)
     })();
 
