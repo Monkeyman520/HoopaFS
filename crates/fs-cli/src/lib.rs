@@ -1,5 +1,6 @@
 mod stage5;
 mod stage6;
+mod stage7;
 
 use fs_core::{
     BatchOp, BranchId, CapabilitySet, CommitId, DurabilityMode, EncryptionPolicy, EncryptionScope,
@@ -352,6 +353,15 @@ fn execute_command(opts: &CliGlobalOpts, pos: &[String]) -> FsResult<String> {
         Some("audit") => return stage5::execute_audit_command(opts, &pos[1..]),
         Some("sandbox") => return stage5::execute_sandbox_command(opts, &pos[1..]),
         Some("stage6") => return stage6::execute_stage6_command(opts, &pos[1..]),
+        Some("cluster") => return stage7::execute_cluster_command(opts, &pos[1..]),
+        Some("lease") => return stage7::execute_lease_command(opts, &pos[1..]),
+        Some("shard") => return stage7::execute_shard_command(opts, &pos[1..]),
+        Some("auto-sync") => return stage7::execute_auto_sync_command(opts, &pos[1..]),
+        Some("sync") if pos.get(1).map(|s| s.as_str()) == Some("bidirectional")
+            && pos.iter().any(|a| a == "--endpoint") =>
+        {
+            return stage7::execute_sync_bidirectional_http(opts, &pos[2..]);
+        }
         _ => {}
     }
     let shared_audit = stage5::open_audit_sink(opts)?;
@@ -361,7 +371,17 @@ fn execute_command(opts: &CliGlobalOpts, pos: &[String]) -> FsResult<String> {
     match pos.first().map(|s| s.as_str()) {
         Some("diff") => return stage5::execute_diff_command(&core, opts, &pos[1..]),
         Some("merge") => return stage5::execute_merge_command(&core, opts, &pos[1..], shared_audit),
-        Some("sync") => return stage5::execute_sync_command(&core, opts, &pos[1..], shared_audit),
+        Some("sync") => {
+            if pos.get(1).map(|s| s.as_str()) == Some("bidirectional") {
+                return stage7::execute_sync_bidirectional_local(
+                    &core,
+                    opts,
+                    &pos[2..],
+                    shared_audit,
+                );
+            }
+            return stage5::execute_sync_command(&core, opts, &pos[1..], shared_audit);
+        }
         Some("mount") => return stage5::execute_mount_command(&core, opts, &pos[1..], shared_audit),
         _ => {}
     }
@@ -1601,4 +1621,6 @@ Commands:
   image mount [--selector <SEL>] <PFS> <ls|cat|stat> <PATH>
   backup create [--layout <route-d-pack|route-d-dir|route-c-pack|route-c-dir|dual-region|redb-single>] [--overwrite] <BACKUP_DIR>
   backup verify <BACKUP_DIR> | backup restore [--overwrite] <BACKUP_DIR> <TARGET_POOL_PATH>
-  stage6 capabilities|fuse-passthrough-probe|external-mount|pool-open|export-pfs|mount-archive|mount-remote-pfs ...";
+  stage6 capabilities|fuse-passthrough-probe|external-mount|pool-open|export-pfs|mount-archive|mount-remote-pfs ...
+  cluster status|health|gc ... | lease acquire|renew|revoke ... | shard map|assign ...
+  sync bidirectional ... | auto-sync status|configure|trigger ...";

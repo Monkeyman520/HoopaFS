@@ -16,10 +16,13 @@ fs-platform.workspace = true
 fs-crypto.workspace = true
 fs-sync.workspace = true
 fs-server.workspace = true
+fs-cluster.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+tokio.workspace = true
+axum.workspace = true
 tempfile.workspace = true
