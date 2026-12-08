@@ -36,6 +36,10 @@ path = "stage4_exit_gate/main.rs"
 name = "stage5_exit_gate"
 path = "stage5_exit_gate/main.rs"
 
+[[test]]
+name = "stage6_exit_gate"
+path = "stage6_exit_gate/main.rs"
+
 [dependencies]
 fs-core.workspace = true
 fs-crypto.workspace = true
@@ -54,8 +58,14 @@ parking_lot.workspace = true
 proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+zip.workspace = true
+tar.workspace = true
+flate2.workspace = true
+zstd.workspace = true
+opendal.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

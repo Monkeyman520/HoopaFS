@@ -1,0 +1,104 @@
+{
+  "generated_at": "unix_ns:1796701478240585900",
+  "os": "windows",
+  "arch": "x86_64",
+  "compression": [
+    {
+      "algorithm": "None",
+      "dataset": "compressible_json_512k",
+      "raw_bytes": 8388608,
+      "stored_bytes": 8388608,
+      "ratio": 1.0,
+      "space_savings_pct": 0.0,
+      "write_mb_s": 892.3,
+      "read_mb_s": 519.0,
+      "skipped_blocks": 0
+    },
+    {
+      "algorithm": "None",
+      "dataset": "incompressible_rand_128k",
+      "raw_bytes": 2097152,
+      "stored_bytes": 2097152,
+      "ratio": 1.0,
+      "space_savings_pct": 0.0,
+      "write_mb_s": 485.5,
+      "read_mb_s": 3120.1,
+      "skipped_blocks": 0
+    },
+    {
+      "algorithm": "LZ4",
+      "dataset": "compressible_json_512k",
+      "raw_bytes": 8388608,
+      "stored_bytes": 34784,
+      "ratio": 241.16,
+      "space_savings_pct": 99.59,
+      "write_mb_s": 207.0,
+      "read_mb_s": 2117.1,
+      "skipped_blocks": 0
+    },
+    {
+      "algorithm": "LZ4",
+      "dataset": "incompressible_rand_128k",
+      "raw_bytes": 2097152,
+      "stored_bytes": 2097152,
+      "ratio": 1.0,
+      "space_savings_pct": 0.0,
+      "write_mb_s": 986.6,
+      "read_mb_s": 5558.6,
+      "skipped_blocks": 16
+    },
+    {
+      "algorithm": "Zstd-3",
+      "dataset": "compressible_json_512k",
+      "raw_bytes": 8388608,
+      "stored_bytes": 2336,
+      "ratio": 3591.01,
+      "space_savings_pct": 99.97,
+      "write_mb_s": 537.2,
+      "read_mb_s": 483.7,
+      "skipped_blocks": 0
+    },
+    {
+      "algorithm": "Zstd-3",
+      "dataset": "incompressible_rand_128k",
+      "raw_bytes": 2097152,
+      "stored_bytes": 2097152,
+      "ratio": 1.0,
+      "space_savings_pct": 0.0,
+      "write_mb_s": 69.8,
+      "read_mb_s": 4392.7,
+      "skipped_blocks": 16
+    }
+  ],
+  "dedup": {
+    "blobs_written": 64,
+    "unique_contents": 4,
+    "logical_bytes": 1048576,
+    "physical_bytes": 65536,
+    "bytes_saved": 983040,
+    "savings_pct": 93.75,
+    "writes_per_sec": 212624.6
+  },
+  "remote_pfs": {
+    "raw_unique_bytes": 786432,
+    "full_pfs_bytes": 11569,
+    "target_file_bytes": 65536,
+    "mount_data_bytes_read": 0,
+    "single_file_bytes_downloaded": 269,
+    "bandwidth_reduction_pct": 97.67
+  },
+  "tiering": {
+    "hot_hit_avg_us": 4.5,
+    "cold_miss_avg_us": 334.94,
+    "cold_cache_hit_avg_us": 0.17,
+    "cold_cache_speedup_vs_miss": 1970.24
+  },
+  "registered_io": {
+    "ops_count": 400,
+    "payload_bytes": 32768,
+    "baseline_alloc_ops_per_sec": 500000000.0,
+    "registered_ring_ops_per_sec": 1386962.6,
+    "throughput_gain_pct": -99.72,
+    "buffer_reuse_pct": 98.0
+  }
+}
