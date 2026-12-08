@@ -1,5 +1,7 @@
 use fs_core::{FsError, FsResult, HoopaCore, SessionId, WorkspaceId};
-use fs_platform::{FuseCoherenceMode, FuseMountConfig, FusePassthroughConfig, FuserMount};
+use fs_platform::{
+    FuseCoherenceMode, FuseMountConfig, FusePassthroughConfig, FuserMount, probe_fuse_passthrough,
+};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -28,6 +30,8 @@ pub struct FuseMountInfo {
     pub mountpoint: PathBuf,
     pub coherence: FuseCoherenceMode,
     pub mmap_supported: bool,
+    #[serde(default)]
+    pub passthrough_active: bool,
 }
 
 struct ActiveMount {
@@ -61,6 +65,14 @@ impl FuseMountManager {
         let ws = entry.workspace.clone();
         let sess = self.core.new_session(sess_id, ws.id, "linux-fuse");
 
+        let passthrough_active = req
+            .passthrough
+            .as_ref()
+            .map(|p| {
+                p.effective_mode() != fs_core::FusePassthroughMode::Disabled
+                    && probe_fuse_passthrough().supported
+            })
+            .unwrap_or(false);
         let cfg = FuseMountConfig {
             mountpoint: req.mountpoint.clone(),
             coherence: req.coherence,
@@ -76,6 +88,7 @@ impl FuseMountManager {
             mountpoint: req.mountpoint,
             coherence: req.coherence,
             mmap_supported,
+            passthrough_active,
         };
         self.mounts.lock().insert(
             mount_id,

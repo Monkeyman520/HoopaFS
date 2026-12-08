@@ -156,6 +156,18 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             get(sync_plane::admin_list_mounts).post(sync_plane::admin_start_mount),
         )
         .route(
+            "/v1/admin/capabilities",
+            get(control_plane::stage6_capabilities),
+        )
+        .route(
+            "/v1/admin/stage6/metrics",
+            get(control_plane::stage6_metrics),
+        )
+        .route(
+            "/v1/admin/stage6/external-mount/probe",
+            post(control_plane::stage6_probe_external_mount),
+        )
+        .route(
             "/v1/admin/mounts/{id}",
             delete(sync_plane::admin_stop_mount),
         )

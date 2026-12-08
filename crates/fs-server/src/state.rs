@@ -1,7 +1,8 @@
-use fs_core::{AuditSink, HoopaCore};
+use fs_core::{AuditSink, HoopaCore, RegisteredBufferConfig, RegisteredBufferPool};
 use fs_crypto::MemoryAuditSink;
-use fs_platform::DesktopMountManager;
+use fs_platform::{DesktopMountManager, probe_fuse_passthrough};
 use fs_sync::{InMemorySyncCheckpointStore, MergeDriverRegistry, MergeEngine};
+use serde_json::json;
 use std::sync::Arc;
 
 use crate::auth::TokenStore;
@@ -41,6 +42,7 @@ pub struct DaemonState {
     pub audit: Arc<dyn AuditSink>,
     pub merge_drivers: Arc<MergeDriverRegistry>,
     pub sync_checkpoints: Arc<InMemorySyncCheckpointStore>,
+    pub registered_io_pool: Arc<RegisteredBufferPool>,
 }
 
 impl DaemonState {
@@ -61,6 +63,10 @@ impl DaemonState {
         let desktop_mounts = Arc::new(DesktopMountManager::with_audit_sink(audit.clone()));
         let merge_drivers = Arc::new(MergeDriverRegistry::new());
         let sync_checkpoints = Arc::new(InMemorySyncCheckpointStore::new());
+        let registered_io_pool = Arc::new(
+            RegisteredBufferPool::new(RegisteredBufferConfig::default())
+                .expect("valid default RegisteredBufferConfig"),
+        );
         Arc::new(Self {
             core,
             dispatcher,
@@ -71,6 +77,26 @@ impl DaemonState {
             audit,
             merge_drivers,
             sync_checkpoints,
+            registered_io_pool,
+        })
+    }
+
+    pub fn stage6_capabilities_json(&self) -> serde_json::Value {
+        let pt_probe = probe_fuse_passthrough();
+        json!({
+            "meta_capabilities": self.core.meta().capabilities(),
+            "blob_capabilities": self.core.blob().capabilities(),
+            "registered_io": self.registered_io_pool.stats(),
+            "fuse_passthrough_probe": pt_probe,
+        })
+    }
+
+    pub fn stage6_metrics_json(&self) -> serde_json::Value {
+        json!({
+            "capabilities": self.stage6_capabilities_json(),
+            "capacity": self.core.blob().capacity_stats(),
+            "workspaces": self.workspaces.list(),
+            "fuse_mounts": self.fuse_mgr.list(),
         })
     }
 

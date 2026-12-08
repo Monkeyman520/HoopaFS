@@ -8,6 +8,7 @@ use fs_core::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::fuse_mgr::MountFuseReq;
@@ -469,6 +470,53 @@ pub async fn unmount_fuse(
         .await
     {
         Ok(()) => (StatusCode::OK, Json(json!({ "unmounted": id }))).into_response(),
+        Err(e) => ApiError(e).into_response(),
+    }
+}
+
+pub async fn stage6_capabilities(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    (StatusCode::OK, Json(state.stage6_capabilities_json())).into_response()
+}
+
+pub async fn stage6_metrics(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    (StatusCode::OK, Json(state.stage6_metrics_json())).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ProbeExternalMountBody {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub protocol: Option<fs_storage::ExternalMountProtocol>,
+}
+
+pub async fn stage6_probe_external_mount(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<ProbeExternalMountBody>,
+) -> Response {
+    if let Err(e) = auth_admin(&state, &headers) {
+        return e.into_response();
+    }
+    let proto = req.protocol.unwrap_or(fs_storage::ExternalMountProtocol::Nfs);
+    let path = req.path;
+    match state
+        .dispatcher
+        .run(move || Ok(fs_storage::probe_external_mount(&path, proto)))
+        .await
+    {
+        Ok(probe) => (StatusCode::OK, Json(probe)).into_response(),
         Err(e) => ApiError(e).into_response(),
     }
 }

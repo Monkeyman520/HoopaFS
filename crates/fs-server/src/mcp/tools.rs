@@ -1,16 +1,18 @@
 use fs_core::{
     BatchOp, BranchId, CapabilitySet, ChangeFeedFilter, ChangeSummary, CheckpointId, CommitId,
-    FsError, FsResult, MergeSessionId, RequiredCap, VolumeId, Workspace, XattrSetFlags,
-    now_unix_ns,
+    FsError, FsResult, MergeSessionId, OverlayCopyUpMode, PortabilityProfile, QuotaConfig,
+    RequiredCap, VolumeId, Workspace, XattrSetFlags, now_unix_ns,
 };
 use fs_sync::{ConflictResolution, compute_commit_diff};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::auth::TokenPrincipal;
 use crate::mcp::protocol::{McpToolDef, McpToolResult};
 use crate::state::DaemonState;
+use crate::workspace_registry::{CreateOverlayWorkspaceReq, OverlayLowerSpec};
 
 pub fn effective_workspace(base: &Workspace, principal: &TokenPrincipal) -> Workspace {
     let mut ws = base.clone();
@@ -124,6 +126,15 @@ pub fn list_tools() -> Vec<McpToolDef> {
         })),
         tool("audit_recent", "Return recent security/lifecycle audit events (SEC-016)", json!({
             "type": "object", "properties": { "limit": { "type": "integer" } }
+        })),
+        tool("stage6_capabilities", "Inspect Stage 6 metadata/blob capabilities, IO-003 buffer pool, and FUSE_PASSTHROUGH probe (INV-025)", json!({
+            "type": "object", "properties": {}
+        })),
+        tool("stage6_probe_external_mount", "Probe an OS-mounted NFS/SMB directory upfront (ST-012, INV-025)", json!({
+            "type": "object", "properties": { "path": { "type": "string" }, "protocol": { "type": "string", "enum": ["nfs", "smb"] } }, "required": ["path"]
+        })),
+        tool("stage6_attach_lower", "Mount a read-only ZIP, TAR, ExternalMount, or remote .pfs overlay workspace (VersionAdmin)", json!({
+            "type": "object", "properties": { "lower": { "type": "object" }, "read_only": { "type": "boolean" } }, "required": ["lower"]
         })),
     ]
 }
@@ -645,6 +656,62 @@ fn execute_tool_sync(
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(32) as usize;
             let events = state.audit.recent(limit)?;
             serde_json::to_value(events).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "stage6_capabilities" => Ok(state.stage6_capabilities_json()),
+        "stage6_probe_external_mount" => {
+            let path = PathBuf::from(get_str("path")?);
+            let proto = match args
+                .get("protocol")
+                .and_then(|v| v.as_str())
+                .unwrap_or("nfs")
+            {
+                "nfs" => fs_storage::ExternalMountProtocol::Nfs,
+                "smb" => fs_storage::ExternalMountProtocol::Smb,
+                other => {
+                    return Err(FsError::InvalidArgument(format!(
+                        "unknown external mount protocol {other:?}"
+                    )));
+                }
+            };
+            let probe = fs_storage::probe_external_mount(&path, proto);
+            serde_json::to_value(probe).map_err(|e| FsError::Io(e.to_string()))
+        }
+        "stage6_attach_lower" => {
+            state
+                .core
+                .caps()
+                .check(ws.id, sess.id, &ws.capabilities, RequiredCap::VersionAdmin)?;
+            let lower_val = args
+                .get("lower")
+                .cloned()
+                .ok_or_else(|| FsError::InvalidArgument("missing lower object".into()))?;
+            let lower: OverlayLowerSpec = serde_json::from_value(lower_val)
+                .map_err(|e| FsError::InvalidArgument(format!("invalid OverlayLowerSpec: {e}")))?;
+            let read_only = args
+                .get("read_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let created = state.workspaces.create_overlay(CreateOverlayWorkspaceReq {
+                workspace_id: None,
+                upper_volume_id: None,
+                lower,
+                copy_up_mode: OverlayCopyUpMode::ExtentCopyUp,
+                portability: PortabilityProfile::Portable,
+                capabilities: if read_only {
+                    CapabilitySet::read_only()
+                } else {
+                    CapabilitySet::read_write()
+                },
+                quota: QuotaConfig::default(),
+                ephemeral: false,
+            })?;
+            Ok(json!({
+                "workspace_id": created.workspace.id.0,
+                "volume_id": created.workspace.volume_id.0,
+                "branch_id": created.workspace.branch_id.0,
+                "lower_origin": created.lower_origin,
+                "read_only": read_only,
+            }))
         }
         other => Err(FsError::InvalidArgument(format!("unknown MCP tool '{}'", other))),
     }

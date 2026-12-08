@@ -1,12 +1,18 @@
 use fs_core::{
-    BranchId, CapabilitySet, CommitId, ContainmentLevel, ContainmentPolicy, FilesystemProvider,
-    FrozenLower, FsError, FsResult, HoopaCore, LowerOrigin, OverlayCopyUpMode, PortabilityProfile,
-    ProviderCapabilities, QuotaConfig, ROOT_INODE_ID, SnapshotLower, ThrottleConfig, VolumeId,
-    Workspace, WorkspaceId,
+    BranchId, CapabilitySet, CommitId, ContainmentLevel, ContainmentPolicy, DurabilityMode,
+    FilesystemProvider, FrozenLower, FsError, FsResult, HoopaCore, LowerOrigin, OverlayCopyUpMode,
+    PoolReservesConfig, PortabilityProfile, ProviderCapabilities, QuotaConfig, ROOT_INODE_ID,
+    SnapshotLower, ThrottleConfig, VolumeId, Workspace, WorkspaceId,
+};
+use fs_image::{
+    DiskBlockCache, HttpRangeSource, ImageViewSelector, OpenDalRangeSource, PfsByteSource,
+    PortableImageLower,
 };
 use fs_platform::{PassthroughConfig, PassthroughProvider};
-use fs_storage::HostDirFrozenLower;
-use fs_image::{ImageViewSelector, PortableImageLower};
+use fs_storage::{
+    ExternalMountBackend, ExternalMountFrozenLower, ExternalMountProtocol, HostDirFrozenLower,
+    OpenDalServiceConfig, TarFrozenLower, ZipFrozenLower,
+};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -29,6 +35,33 @@ pub enum OverlayLowerSpec {
         #[serde(default)]
         selector: Option<ImageViewSelector>,
     },
+    ZipArchive {
+        path: PathBuf,
+    },
+    TarArchive {
+        path: PathBuf,
+    },
+    ExternalMount {
+        root: PathBuf,
+        #[serde(default = "default_nfs_protocol")]
+        protocol: ExternalMountProtocol,
+    },
+    RemotePortableImage {
+        url: Option<String>,
+        s3_endpoint: Option<String>,
+        bucket: Option<String>,
+        key: Option<String>,
+        region: Option<String>,
+        access_key_id: Option<String>,
+        secret_access_key: Option<String>,
+        #[serde(default)]
+        selector: Option<ImageViewSelector>,
+        disk_cache_dir: Option<PathBuf>,
+    },
+}
+
+fn default_nfs_protocol() -> ExternalMountProtocol {
+    ExternalMountProtocol::Nfs
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +209,62 @@ impl WorkspaceRegistry {
             OverlayLowerSpec::PortableImage { path, selector } => Arc::new(
                 PortableImageLower::open(&path, selector.unwrap_or_default())?,
             ),
+            OverlayLowerSpec::ZipArchive { path } => Arc::new(ZipFrozenLower::open(&path)?),
+            OverlayLowerSpec::TarArchive { path } => Arc::new(TarFrozenLower::open(&path)?),
+            OverlayLowerSpec::ExternalMount { root, protocol } => {
+                let backend = ExternalMountBackend::open(
+                    &root,
+                    protocol,
+                    DurabilityMode::Writeback,
+                    PoolReservesConfig::default(),
+                    false,
+                )?;
+                Arc::new(ExternalMountFrozenLower::open(&backend)?)
+            }
+            OverlayLowerSpec::RemotePortableImage {
+                url,
+                s3_endpoint,
+                bucket,
+                key,
+                region,
+                access_key_id,
+                secret_access_key,
+                selector,
+                disk_cache_dir,
+            } => {
+                let src: Arc<dyn PfsByteSource> = if let Some(u) = url {
+                    Arc::new(HttpRangeSource::open(&u)?)
+                } else {
+                    let ep = s3_endpoint.ok_or_else(|| {
+                        FsError::InvalidArgument("missing url or s3_endpoint".into())
+                    })?;
+                    let bkt = bucket.ok_or_else(|| {
+                        FsError::InvalidArgument("missing S3 bucket".into())
+                    })?;
+                    let k = key.ok_or_else(|| FsError::InvalidArgument("missing S3 key".into()))?;
+                    let cfg = OpenDalServiceConfig::S3 {
+                        bucket: bkt,
+                        endpoint: ep,
+                        region: region.unwrap_or_else(|| "us-east-1".into()),
+                        root: String::new(),
+                        access_key_id: access_key_id.unwrap_or_default(),
+                        secret_access_key: secret_access_key.unwrap_or_default(),
+                    };
+                    Arc::new(OpenDalRangeSource::from_config(&cfg, k)?)
+                };
+                let disk_cache = match disk_cache_dir {
+                    Some(d) => Some(Arc::new(DiskBlockCache::open(d)?)),
+                    None => None,
+                };
+                Arc::new(PortableImageLower::open_source(
+                    src,
+                    selector.unwrap_or_default(),
+                    fs_image::DEFAULT_LAZY_CACHE_BYTES,
+                    disk_cache,
+                    &[],
+                    None,
+                )?)
+            }
         };
 
         let upper_vol = VolumeId(
