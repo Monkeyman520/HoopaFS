@@ -143,11 +143,12 @@
   - references FilesystemProvider
 
 ### ChangeFeed
-- **Definition:** A bounded ordered per-`Branch` commit change journal (`EVT-001`) recorded on commit publication and queried via `watch_commits(branch, from_rev)`, returning `Resync Required` upon cursor expiration or `Rollback` (`INV-027`).
+- **Definition:** A bounded ordered per-`Branch` commit change journal (`EVT-001`) recorded on commit publication, supporting P0 pull queries (`watch_commits(branch, from_rev)`) and P1 bounded push subscriptions (in-process stream with path/event filters, `HTTP` SSE, and `MCP` notifications), emitting `ResyncRequired` upon cursor expiration, subscriber lag, or `BranchEpoch` rollback (`INV-027`).
 - **Synonyms:** Ordered Branch Change Feed, EVT-001
 - **Relationships:**
   - belongs to Branch
   - references Commit
+  - communicates with StandaloneDaemon
 
 ### FrozenLowerOverlay
 - **Definition:** A P0 `FilesystemProvider` layering a writable `Managed` upper `Branch` over an immutable `FrozenLower` (`Snapshot`/`Commit` lower or read-only host directory lower in Stage 2; `PortableImage` in Stage 3), supporting `Whiteout`, `Opaque Directory`, `Metadata Copy-up`, `ExtentCopyUp`, `Full Copy-up` fallback, and stable overlay inode identity (`ADR-054`).
@@ -232,3 +233,64 @@
   - belongs to HoopaFS
   - references BranchEpoch
   - references Session
+
+### SyncAnchor
+- **Definition:** A retained cross-device synchronization baseline (`SYN-002`) pinning a published `Commit` on a `Volume` so GC retains required objects for incremental delta computation and transfer until explicitly advanced or removed.
+- **Relationships:**
+  - belongs to Volume
+  - references Commit
+
+### EncryptionPolicy
+- **Definition:** A storage encryption configuration (`SEC-012`, `SEC-013`) governing cipher suite (`XChaCha20-Poly1305` default or `AES-256-GCM`), `KeySlot`-wrapped Master Key protection, and `FullEncryption` coverage of file contents, sensitive metadata, and temporary staging buffers across `PortableImage` and both `LiveImage` engines (`DualRegionContainer` and `RedbSingleFile`) without breaking crash recovery (`INV-017`).
+- **Synonyms:** SEC-012, SEC-013
+- **Relationships:**
+  - belongs to HoopaFS
+  - references PortableImage
+  - references LiveImage
+  - references StoragePool
+
+### KeySlot
+- **Definition:** An encrypted Master Key wrapping slot bound to a `KeyProvider` credential (`Argon2id` passphrase slot, OS Keychain entry, or `KmsProvider` envelope) enabling non-destructive key rotation, multi-credential unlock, and slot revocation without re-encrypting bulk data.
+- **Relationships:**
+  - belongs to EncryptionPolicy
+  - references KeyProvider
+
+### KeyProvider
+- **Definition:** A `fs-core` trait and `fs-crypto` provider hierarchy (`SEC-014`) supplying or unwrapping Master Keys via `Argon2id` passphrases, OS Keychain adapters (Windows Credential Manager/DPAPI, macOS Keychain, Linux Secret Service with `CapabilityUnsupported` fail-closed probing per `INV-025`), and pluggable `KmsProvider` envelope backends.
+- **Synonyms:** SEC-014, KmsProvider
+- **Relationships:**
+  - belongs to HoopaFS
+  - references KeySlot
+
+### AuditEvent
+- **Definition:** A structured security and lifecycle event record (`SEC-016`) emitted through the `AuditSink` trait across `fs-crypto`, `fs-sync`, `fs-platform`, and `StandaloneDaemon` covering key unlock/rotation, decryption/tamper failures, sync negotiation/publish, merge outcomes, mount/unmount, and sandbox confinement actions.
+- **Synonyms:** AuditSink, SEC-016
+- **Relationships:**
+  - belongs to HoopaFS
+  - references Workspace
+  - references Session
+
+### SyncTransport
+- **Definition:** A transport-agnostic synchronization boundary (`SYN-003`, `SYN-004`) in `fs-sync` driving the unidirectional `Negotiate -> Plan -> Transfer -> Verify -> Stage -> Publish` pipeline over both in-process Pool-to-Pool links and `StandaloneDaemon` `HTTP` chunked resumable endpoints, enforcing target `(HEAD, BranchEpoch)` pre-publish checks (`INV-015`).
+- **Synonyms:** SYN-003, SYN-004
+- **Relationships:**
+  - belongs to HoopaFS
+  - references SyncAnchor
+  - references Snapshot
+  - communicates with StandaloneDaemon
+
+### StagedMergeSession
+- **Definition:** A persisted interactive three-way `Branch` merge session (`VER-010`) tracking LCA base, target/source `Commit`s, path-level conflict records, and pluggable `MergeDriver` (`VER-011`) resolutions before atomic multi-parent `Commit` publication, ensuring unfinished or aborted merges never mutate target `HEAD` (`INV-016`).
+- **Synonyms:** VER-010, MergeDriver
+- **Relationships:**
+  - belongs to Volume
+  - references Branch
+  - references Commit
+
+### DesktopMountAdapter
+- **Definition:** A cross-platform native mount and OS sandbox integration layer (`SEC-015`) in `fs-platform` extending the unified `MountAdapter` contract to Windows (`winfsp-x64.dll` dynamic WinFsp binding + `Job Object`/`Restricted Token` sandbox) and macOS (pure-Rust loopback `NFSv3` server + `macFUSE` adapter + `sandbox-exec` Seatbelt confinement) with honest `CapabilityUnsupported` probing (`INV-025`).
+- **Synonyms:** WinFsp, macFUSE, NFSv3, SEC-015
+- **Relationships:**
+  - belongs to HoopaFS
+  - depends on Workspace
+  - communicates with StandaloneDaemon
