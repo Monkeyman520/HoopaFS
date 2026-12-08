@@ -282,4 +282,129 @@ fn inode_meta_and_capabilities_serde_backward_compatible() {
     let decoded: InodeMeta = serde_json::from_value(legacy).unwrap();
     assert!(decoded.xattrs.is_empty());
     assert_eq!(decoded.nlink, 1);
+
+    let mut legacy_caps = serde_json::to_value(BackendCapabilities::default()).unwrap();
+    legacy_caps.as_object_mut().unwrap().remove("supports_full_encryption");
+    legacy_caps.as_object_mut().unwrap().remove("supports_keychain");
+    let caps: BackendCapabilities = serde_json::from_value(legacy_caps).unwrap();
+    assert!(!caps.supports_full_encryption);
+    assert!(!caps.supports_keychain);
+}
+
+#[test]
+fn secure_workspace_rejects_unencrypted_backends_honestly() {
+    use fs_core::{EncryptionPolicy, EncryptionScope};
+
+    let unencrypted = BackendCapabilities::default();
+    let encrypted = BackendCapabilities {
+        supports_full_encryption: true,
+        ..Default::default()
+    };
+    let err = FilesystemProfile::SecureWorkspace
+        .validate_encryption(&EncryptionPolicy::default(), &encrypted, &encrypted)
+        .unwrap_err();
+    assert!(matches!(err, FsError::CapabilityUnsupported(_)));
+
+    let err2 = FilesystemProfile::SecureWorkspace
+        .validate_encryption(&EncryptionPolicy::full_default(), &unencrypted, &encrypted)
+        .unwrap_err();
+    assert!(matches!(err2, FsError::CapabilityUnsupported(_)));
+
+    assert!(FilesystemProfile::SecureWorkspace
+        .validate_encryption(&EncryptionPolicy::full_default(), &encrypted, &encrypted)
+        .is_ok());
+    assert_eq!(
+        EncryptionPolicy::full_default().scope,
+        EncryptionScope::FullEncryption
+    );
+}
+
+#[test]
+fn change_feed_hub_filters_lags_and_notifies_rollback() {
+    use fs_core::{
+        BranchEpoch, BranchId, ChangeFeedEntry, ChangeFeedFilter, ChangeFeedHub, ChangeFeedNotice,
+        ChangeSummary, CommitId,
+    };
+
+    let hub = ChangeFeedHub::new();
+    let br = BranchId(10);
+    let sub_src = hub.subscribe(
+        br,
+        ChangeFeedFilter {
+            path_prefixes: vec!["/src/".into()],
+            event_kinds: vec!["modify".into()],
+        },
+        8,
+    );
+    let sub_lag = hub.subscribe(br, ChangeFeedFilter::default(), 2);
+
+    hub.publish_entry(&ChangeFeedEntry {
+        seq: 1,
+        branch_id: br,
+        epoch: BranchEpoch(1),
+        commit_id: CommitId(100),
+        summary: ChangeSummary {
+            modified: 1,
+            touched_paths: vec!["/docs/readme.md".into()],
+            ..Default::default()
+        },
+        created_ns: 1,
+    });
+    hub.publish_entry(&ChangeFeedEntry {
+        seq: 2,
+        branch_id: br,
+        epoch: BranchEpoch(1),
+        commit_id: CommitId(101),
+        summary: ChangeSummary {
+            modified: 1,
+            touched_paths: vec!["/src/lib.rs".into()],
+            ..Default::default()
+        },
+        created_ns: 2,
+    });
+    hub.publish_entry(&ChangeFeedEntry {
+        seq: 3,
+        branch_id: br,
+        epoch: BranchEpoch(1),
+        commit_id: CommitId(102),
+        summary: ChangeSummary {
+            created: 1,
+            touched_paths: vec!["/src/new.rs".into()],
+            ..Default::default()
+        },
+        created_ns: 3,
+    });
+
+    // Filtered subscriber receives only seq=2 (/src/ + modify)
+    let got_src = hub.poll_subscription(sub_src, 10).unwrap();
+    assert_eq!(got_src.len(), 1);
+    assert!(matches!(
+        &got_src[0],
+        ChangeFeedNotice::Entry(e) if e.seq == 2
+    ));
+
+    // Capacity=2 subscriber overflowed on seq=3 -> ResyncRequired
+    let got_lag = hub.poll_subscription(sub_lag, 10).unwrap();
+    assert_eq!(got_lag.len(), 1);
+    assert!(matches!(
+        &got_lag[0],
+        ChangeFeedNotice::ResyncRequired {
+            branch_id,
+            new_epoch: None,
+            ..
+        } if *branch_id == br
+    ));
+
+    // Rollback notifies active subscribers with ResyncRequired + new_epoch
+    hub.notify_rollback(br, BranchEpoch(2));
+    let got_rb = hub.poll_subscription(sub_src, 10).unwrap();
+    assert_eq!(got_rb.len(), 1);
+    assert!(matches!(
+        &got_rb[0],
+        ChangeFeedNotice::ResyncRequired {
+            branch_id,
+            new_epoch: Some(BranchEpoch(2)),
+            ..
+        } if *branch_id == br
+    ));
 }

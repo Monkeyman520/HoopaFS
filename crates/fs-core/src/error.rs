@@ -59,6 +59,14 @@ pub enum FsError {
     WouldBlock(String),
     #[error("too many hard links (EMLINK)")]
     TooManyLinks,
+    #[error("decryption or authentication tag verification failed: {0}")]
+    DecryptionFailed(String),
+    #[error("key is locked or unavailable: {0}")]
+    KeyLocked(String),
+    #[error("merge conflict: {0}")]
+    MergeConflict(String),
+    #[error("sync target diverged: {0}")]
+    SyncDiverged(String),
 }
 
 pub type FsResult<T> = Result<T, FsError>;

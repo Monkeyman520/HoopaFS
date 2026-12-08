@@ -1,3 +1,4 @@
+use crate::security::{EncryptionPolicy, EncryptionScope};
 use crate::types::ContainmentLevel;
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,10 @@ pub struct BackendCapabilities {
     pub supports_compaction: bool,
     pub supports_ephemeral_checkpoints: bool,
     pub supports_snapshots: bool,
+    #[serde(default)]
+    pub supports_full_encryption: bool,
+    #[serde(default)]
+    pub supports_keychain: bool,
 }
 
 impl Default for BackendCapabilities {
@@ -23,6 +28,8 @@ impl Default for BackendCapabilities {
             supports_compaction: false,
             supports_ephemeral_checkpoints: true,
             supports_snapshots: true,
+            supports_full_encryption: false,
+            supports_keychain: false,
         }
     }
 }
@@ -98,6 +105,34 @@ impl FilesystemProfile {
                     self
                 )));
             }
+        }
+        Ok(())
+    }
+
+    pub fn requires_full_encryption(&self) -> bool {
+        matches!(self, Self::SecureWorkspace)
+    }
+
+    /// Validates an explicit `EncryptionPolicy` against backend capabilities (`INV-025`, `INV-017`).
+    pub fn validate_encryption(
+        &self,
+        policy: &EncryptionPolicy,
+        meta_caps: &BackendCapabilities,
+        blob_caps: &BackendCapabilities,
+    ) -> FsResult<()> {
+        self.validate(meta_caps, blob_caps)?;
+        if self.requires_full_encryption() && policy.scope != EncryptionScope::FullEncryption {
+            return Err(FsError::CapabilityUnsupported(format!(
+                "profile {:?} requires FullEncryption policy, got {:?}",
+                self, policy.scope
+            )));
+        }
+        if policy.scope == EncryptionScope::FullEncryption
+            && (!meta_caps.supports_full_encryption || !blob_caps.supports_full_encryption)
+        {
+            return Err(FsError::CapabilityUnsupported(
+                "FullEncryption requested on backend without full encryption support".into(),
+            ));
         }
         Ok(())
     }

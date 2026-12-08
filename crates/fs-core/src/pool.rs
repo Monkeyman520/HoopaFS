@@ -270,6 +270,9 @@ impl HoopaCore {
     pub fn ver(&self) -> &Arc<VersionEngine> {
         &self.ver
     }
+    pub fn feed_hub(&self) -> &Arc<crate::version::ChangeFeedHub> {
+        self.ver.feed_hub()
+    }
     pub fn gc(&self) -> &Arc<HybridGc> {
         &self.gc
     }

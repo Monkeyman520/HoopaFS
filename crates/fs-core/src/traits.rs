@@ -7,8 +7,9 @@ use crate::error::FsResult;
 use crate::profile::BackendCapabilities;
 use crate::types::{
     BlobId, BlobState, BranchEpoch, BranchId, CommitId, ContentRevision, DurabilityMode, Generation,
-    InodeId, InodeMeta, LocationGeneration, LogicalLineageId, OperationId, PhysicalLocation, PoolId,
-    PoolCapacityStats, ReaddirCookie, ReaddirPage, ReserveClass, SnapshotId, VolumeId,
+    InodeId, InodeMeta, LocationGeneration, LogicalLineageId, MergeSessionId, OperationId,
+    PhysicalLocation, PoolCapacityStats, PoolId, ReaddirCookie, ReaddirPage, ReserveClass,
+    SnapshotId, StagedMergeSession, VolumeId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +72,8 @@ pub struct ChangeSummary {
     pub created: u64,
     pub modified: u64,
     pub removed: u64,
+    #[serde(default)]
+    pub touched_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +84,35 @@ pub struct ChangeFeedEntry {
     pub commit_id: CommitId,
     pub summary: ChangeSummary,
     pub created_ns: u64,
+}
+
+/// Push notification delivered by `ChangeFeedHub` (`EVT-001` P1, `INV-027`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "notice_type", rename_all = "snake_case")]
+pub enum ChangeFeedNotice {
+    Entry(ChangeFeedEntry),
+    ResyncRequired {
+        branch_id: BranchId,
+        reason: String,
+        last_seq: u64,
+        new_epoch: Option<BranchEpoch>,
+    },
+}
+
+/// Exported dentry tuple for snapshot/commit tree transfer (`fs-sync`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedDentryRecord {
+    pub parent: InodeId,
+    pub name: String,
+    pub target: InodeId,
+}
+
+/// Portable commit tree snapshot exchanged during Diff/Merge/Sync (`fs-sync`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitTreeExport {
+    pub node: CommitNode,
+    pub inodes: Vec<InodeMeta>,
+    pub dentries: Vec<ExportedDentryRecord>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +327,50 @@ pub trait MetadataStore: Send + Sync {
         message: Option<String>,
         created_ns: u64,
     ) -> FsResult<CommitNode>;
+
+    /// Publishes an atomic multi-parent merge commit on `branch` (`VER-010`, `INV-016`).
+    fn publish_merge_commit(
+        &self,
+        _volume: VolumeId,
+        _branch: BranchId,
+        _parents: Vec<CommitId>,
+        _message: Option<String>,
+        _summary: ChangeSummary,
+        _now_ns: u64,
+    ) -> FsResult<CommitNode> {
+        Err(crate::error::FsError::NotSupported)
+    }
+
+    fn put_merge_session(&self, _session: StagedMergeSession) -> FsResult<()> {
+        Err(crate::error::FsError::NotSupported)
+    }
+    fn get_merge_session(&self, _session_id: MergeSessionId) -> FsResult<Option<StagedMergeSession>> {
+        Err(crate::error::FsError::NotSupported)
+    }
+    fn list_merge_sessions(&self, _branch: Option<BranchId>) -> FsResult<Vec<StagedMergeSession>> {
+        Ok(Vec::new())
+    }
+    fn delete_merge_session(&self, _session_id: MergeSessionId) -> FsResult<bool> {
+        Ok(false)
+    }
+
+    fn export_commit_tree(&self, _commit: CommitId) -> FsResult<CommitTreeExport> {
+        Err(crate::error::FsError::NotSupported)
+    }
+    fn import_commit_snapshot(&self, _export: CommitTreeExport) -> FsResult<()> {
+        Err(crate::error::FsError::NotSupported)
+    }
+    fn advance_branch_head_checked(
+        &self,
+        _branch: BranchId,
+        _expected_head: CommitId,
+        _expected_epoch: BranchEpoch,
+        _new_head: CommitId,
+        _summary: ChangeSummary,
+        _now_ns: u64,
+    ) -> FsResult<BranchMeta> {
+        Err(crate::error::FsError::NotSupported)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

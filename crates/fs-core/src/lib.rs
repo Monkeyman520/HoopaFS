@@ -5,9 +5,11 @@ pub mod io;
 pub mod isolation;
 pub mod layout;
 pub mod maintenance;
+pub mod platform;
 pub mod pool;
 pub mod profile;
 pub mod provider;
+pub mod security;
 pub mod state;
 pub mod traits;
 pub mod transaction;
@@ -32,6 +34,7 @@ pub use maintenance::{
     CompactionReport, GcReport, HybridGc, MaintenanceBudget, PackCompactor, ReaderPinGuard,
     ReaderPinRegistry, ScrubEngine, ScrubReport,
 };
+pub use platform::{DesktopMountCapabilities, MountDescriptor, MountKind};
 pub use pool::{CoreConfig, HoopaCore, now_unix_ns};
 pub use profile::{
     BackendCapabilities, FilesystemProfile, PortabilityProfile, ProviderCapabilities,
@@ -41,18 +44,27 @@ pub use provider::{
     BatchOp, FilesystemProvider, FrozenLower, LowerNodeMeta, LowerOrigin, ManagedProvider,
     OverlayProvider, SetAttr, SnapshotLower, batch_write, execute_apply_batch,
 };
+pub use security::{
+    AuditAction, AuditEvent, AuditOutcome, AuditSink, CipherSuite, EncryptionPolicy,
+    EncryptionScope, KdfParams, KeyProvider, KeySlotId, KeySlotKind, KeySlotMeta, KmsProvider,
+    NoopAuditSink, SharedAuditSink, SharedKeyProvider, SharedKmsProvider,
+};
 pub use state::{BranchStateSnapshot, ThreeStateTracker};
 pub use traits::{
-    BlobStore, BranchMeta, ChangeFeedEntry, ChangeSummary, CommitNode, CommitOutcome,
-    DurabilityDevice, InvalidationHook, MetaOp, MetadataMemoryStats, MetadataStore, MutationPlan,
-    ObjectRecord, ReadCheck, RetentionRoots, SegmentInfo, SharedBlobStore, SharedMetadataStore,
-    SnapshotMeta, SyncAnchor,
+    BlobStore, BranchMeta, ChangeFeedEntry, ChangeFeedNotice, ChangeSummary, CommitNode,
+    CommitOutcome, CommitTreeExport, DurabilityDevice, ExportedDentryRecord, InvalidationHook,
+    MetaOp, MetadataMemoryStats, MetadataStore, MutationPlan, ObjectRecord, ReadCheck,
+    RetentionRoots, SegmentInfo, SharedBlobStore, SharedMetadataStore, SnapshotMeta, SyncAnchor,
 };
 pub use transaction::{TxgConfig, TxgCoordinator, TxgRecord, TxgState};
-pub use version::{EphemeralCheckpointRecord, VersionEngine};
+pub use version::{
+    ChangeFeedHub, DEFAULT_FEED_BUFFER_CAPACITY, EphemeralCheckpointRecord, VersionEngine,
+};
 pub use types::{
-    AdvisoryLockKind, ContainmentLevel, ContainmentPolicy, FallocateMode, MAX_NLINK, PosixLockRange,
-    SeekWhence, ThrottleConfig, ThrottleMode, XattrLimits, XattrSetFlags,
+    AdvisoryLockKind, ChangeFeedFilter, ContainmentLevel, ContainmentPolicy, FallocateMode,
+    MAX_NLINK, MergeConflictKind, MergeSessionId, PosixLockRange, SeekWhence, StagedMergeConflict,
+    StagedMergeSession, StagedMergeStatus, ThrottleConfig, ThrottleMode, XattrLimits,
+    XattrSetFlags,
     AtimePolicy, BlobId, BlobState, BranchEpoch, BranchId, CheckpointId, CommitId, ContentRevision,
     DEFAULT_CHUNK_SIZE, Dentry, DurabilityMode, ExtentEntry, FileStat, Generation, HandleId,
     INLINE_THRESHOLD_DEFAULT, INLINE_THRESHOLD_MAX, InodeId, InodeMeta, LocationGeneration,

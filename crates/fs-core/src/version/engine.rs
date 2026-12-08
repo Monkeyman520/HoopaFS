@@ -7,13 +7,15 @@ use crate::cache::{DirtyBufferManager, DirtyFileState};
 use crate::error::{FsError, FsResult};
 use crate::io::{HandleFastPath, HandleRegistry};
 use crate::traits::{
-    BranchMeta, ChangeFeedEntry, ChangeSummary, CommitNode, InvalidationHook,
+    BranchMeta, ChangeFeedEntry, ChangeFeedNotice, ChangeSummary, CommitNode, InvalidationHook,
     SharedMetadataStore, SnapshotMeta, SyncAnchor,
 };
 use crate::transaction::TxgCoordinator;
 use crate::types::{
-    BranchEpoch, BranchId, CheckpointId, CommitId, InodeId, SnapshotId, VolumeId,
+    BranchEpoch, BranchId, ChangeFeedFilter, CheckpointId, CommitId, InodeId, SnapshotId,
+    VolumeId,
 };
+use crate::version::feed::ChangeFeedHub;
 
 #[derive(Debug, Clone)]
 pub struct EphemeralCheckpointRecord {
@@ -37,6 +39,8 @@ pub struct VersionEngine {
     hooks: Mutex<Vec<Arc<dyn InvalidationHook>>>,
     checkpoints: Mutex<HashMap<CheckpointId, EphemeralCheckpointRecord>>,
     next_ckpt_id: AtomicU64,
+    last_published_seq: AtomicU64,
+    feed_hub: Arc<ChangeFeedHub>,
 }
 
 impl VersionEngine {
@@ -56,7 +60,34 @@ impl VersionEngine {
             hooks: Mutex::new(Vec::new()),
             checkpoints: Mutex::new(HashMap::new()),
             next_ckpt_id: AtomicU64::new(1),
+            last_published_seq: AtomicU64::new(0),
+            feed_hub: Arc::new(ChangeFeedHub::new()),
         }
+    }
+
+    pub fn feed_hub(&self) -> &Arc<ChangeFeedHub> {
+        &self.feed_hub
+    }
+
+    pub fn subscribe_feed(
+        &self,
+        branch_id: BranchId,
+        filter: ChangeFeedFilter,
+        buffer_capacity: usize,
+    ) -> u64 {
+        self.feed_hub.subscribe(branch_id, filter, buffer_capacity)
+    }
+
+    pub fn unsubscribe_feed(&self, sub_id: u64) -> bool {
+        self.feed_hub.unsubscribe(sub_id)
+    }
+
+    pub fn poll_feed(&self, sub_id: u64, limit: usize) -> FsResult<Vec<ChangeFeedNotice>> {
+        self.feed_hub.poll_subscription(sub_id, limit)
+    }
+
+    pub fn ack_feed_resync(&self, sub_id: u64) -> FsResult<()> {
+        self.feed_hub.ack_resync(sub_id)
     }
 
     pub fn register_invalidation_hook(&self, hook: Arc<dyn InvalidationHook>) {
@@ -74,8 +105,29 @@ impl VersionEngine {
         summary: ChangeSummary,
         now_ns: u64,
     ) -> FsResult<CommitNode> {
+        let summary_clone = summary.clone();
         self.fast_path.flush_branch(branch_id, false, now_ns)?;
-        self.meta.publish_commit(branch_id, message, summary, now_ns)
+        let node = self.meta.publish_commit(branch_id, message, summary, now_ns)?;
+        if let Some(last) = self
+            .meta
+            .watch_commits(branch_id, 0, 512)
+            .ok()
+            .and_then(|entries| entries.into_iter().rev().find(|e| e.commit_id == node.id))
+        {
+            self.last_published_seq.fetch_max(last.seq, Ordering::Relaxed);
+            self.feed_hub.publish_entry(&last);
+        } else if let Some(branch) = self.meta.get_branch(branch_id)? {
+            let seq = self.last_published_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            self.feed_hub.publish_entry(&ChangeFeedEntry {
+                seq,
+                branch_id,
+                epoch: branch.epoch,
+                commit_id: node.id,
+                summary: summary_clone,
+                created_ns: now_ns,
+            });
+        }
+        Ok(node)
     }
 
     pub fn create_snapshot(
@@ -180,6 +232,7 @@ impl VersionEngine {
         for hook in hooks {
             hook.on_branch_rollback(branch_id, updated.epoch);
         }
+        self.feed_hub.notify_rollback(branch_id, updated.epoch);
         Ok(updated)
     }
 

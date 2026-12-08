@@ -44,6 +44,7 @@ define_id!(CheckpointId);
 define_id!(OperationId);
 define_id!(TxgId);
 define_id!(LogicalLineageId);
+define_id!(MergeSessionId);
 
 /// Frozen Stage 0 layout constants (ADR-0009).
 pub const INLINE_THRESHOLD_DEFAULT: usize = 1024;
@@ -642,4 +643,65 @@ impl ThrottleConfig {
             && self.write_bps.is_none()
             && self.total_bps.is_none()
     }
+}
+
+/// Filter for P1 `ChangeFeed` push subscriptions (`EVT-001`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeFeedFilter {
+    pub path_prefixes: Vec<String>,
+    pub event_kinds: Vec<String>,
+}
+
+/// Kind of three-way merge conflict recorded in a `StagedMergeSession` (`VER-010`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MergeConflictKind {
+    ContentOverlap,
+    BinaryConflict,
+    ModifyDelete,
+    DeleteModify,
+    AddAdd,
+    TypeMismatch,
+    MetadataConflict,
+}
+
+/// Persisted conflict record inside a `StagedMergeSession` (`VER-010`, `INV-016`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedMergeConflict {
+    pub path: String,
+    pub kind: MergeConflictKind,
+    pub base_blob: Option<BlobId>,
+    pub target_blob: Option<BlobId>,
+    pub source_blob: Option<BlobId>,
+    pub resolved: bool,
+    pub resolution_driver: Option<String>,
+    pub resolved_blob: Option<BlobId>,
+    #[serde(default)]
+    pub resolved_inline: Option<Vec<u8>>,
+    #[serde(default)]
+    pub keep_deleted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StagedMergeStatus {
+    InProgress,
+    ReadyToCommit,
+    Committed,
+    Aborted,
+}
+
+/// Persisted interactive three-way merge session (`VER-010`, `INV-016`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedMergeSession {
+    pub session_id: MergeSessionId,
+    pub volume_id: VolumeId,
+    pub target_branch: BranchId,
+    pub target_head_commit: CommitId,
+    pub target_epoch: BranchEpoch,
+    pub source_commit: CommitId,
+    pub base_commit: Option<CommitId>,
+    pub status: StagedMergeStatus,
+    pub staged_blobs: Vec<BlobId>,
+    pub conflicts: Vec<StagedMergeConflict>,
+    pub clean_merged_paths: Vec<String>,
+    pub created_ns: u64,
 }
