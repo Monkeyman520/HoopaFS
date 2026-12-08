@@ -735,3 +735,144 @@ pub enum FusePassthroughMode {
     Opportunistic,
     Required,
 }
+
+
+define_id!(NodeId);
+define_id!(LeaseId);
+define_id!(FencingToken);
+define_id!(ShardId);
+define_id!(ShardEpoch);
+
+/// Per-`Branch` write lease grant issued by `LeaseManager` / `RaftMetadataGroup` (`ADR-0018`, `INV-029`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseGrant {
+    pub lease_id: LeaseId,
+    pub branch_id: BranchId,
+    pub holder: NodeId,
+    pub fencing_token: FencingToken,
+    pub issued_at_ns: u64,
+    pub expires_at_ns: u64,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+/// Persisted consensus-bound lease record replicated in `Route D` WAL/checkpoints (`ADR-0018`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseRecord {
+    pub lease_id: LeaseId,
+    pub branch_id: BranchId,
+    pub holder: NodeId,
+    pub fencing_token: FencingToken,
+    pub term: u64,
+    pub raft_index: u64,
+    pub issued_at_ns: u64,
+    pub expires_at_ns: u64,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+/// Lightweight `(LeaseId, FencingToken)` carrier passed on fenced mutations and sync publishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseGuard {
+    pub lease_id: LeaseId,
+    pub fencing_token: FencingToken,
+}
+
+/// Replica assignment and leader hint for a single `ShardId` (`ADR-0018`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardAssignment {
+    pub shard_id: ShardId,
+    pub replicas: Vec<NodeId>,
+    #[serde(default)]
+    pub leader_hint: Option<NodeId>,
+}
+
+/// Replicated versioned routing table mapping `VolumeId`s within a `StoragePool` to `ShardId`s (`ADR-0018`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardMapSnapshot {
+    pub pool_id: PoolId,
+    pub epoch: ShardEpoch,
+    pub shard_count: u32,
+    pub volume_shards: BTreeMap<VolumeId, ShardId>,
+    pub shards: BTreeMap<ShardId, ShardAssignment>,
+}
+
+/// Distributed read consistency level (`ADR-0018`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadConsistency {
+    #[default]
+    Linearizable,
+    LeaseRead,
+    BoundedStale,
+}
+
+/// Bounded `MutationPlan` execution caps enforced before remote/replicated commits (`ADR-0010`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationBounds {
+    pub max_ops: usize,
+    pub max_bytes: usize,
+    pub max_duration_ms: u64,
+}
+
+impl Default for MutationBounds {
+    fn default() -> Self {
+        Self {
+            max_ops: 1024,
+            max_bytes: 16 * 1024 * 1024,
+            max_duration_ms: 5000,
+        }
+    }
+}
+
+/// Cross-device bidirectional conflict resolution policy (`SYN-010`, `VER-012`, `INV-015`, `INV-016`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictPolicy {
+    #[default]
+    FailAndStage,
+    AutoMergeOrStage,
+    OursWins,
+    TheirsWins,
+    DuplicateConflictCopy,
+}
+
+/// Trigger mode for `AutoSyncScheduler` (`SYN-011`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoSyncTrigger {
+    Interval { interval_ms: u64 },
+    ChangeFeed { debounce_ms: u64 },
+}
+
+impl Default for AutoSyncTrigger {
+    fn default() -> Self {
+        Self::Interval { interval_ms: 1000 }
+    }
+}
+
+/// Bounded scheduling policy for `AutoSyncScheduler` (`SYN-011`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoSyncPolicy {
+    pub trigger: AutoSyncTrigger,
+    pub conflict_policy: ConflictPolicy,
+    pub max_concurrency: usize,
+    pub max_bytes_per_sec: u64,
+    pub initial_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub max_retries: u32,
+}
+
+impl Default for AutoSyncPolicy {
+    fn default() -> Self {
+        Self {
+            trigger: AutoSyncTrigger::default(),
+            conflict_policy: ConflictPolicy::FailAndStage,
+            max_concurrency: 2,
+            max_bytes_per_sec: 16 * 1024 * 1024,
+            initial_backoff_ms: 100,
+            max_backoff_ms: 5000,
+            max_retries: 5,
+        }
+    }
+}

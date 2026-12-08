@@ -29,6 +29,16 @@ pub struct BackendCapabilities {
     pub supports_registered_io: bool,
     #[serde(default)]
     pub supports_fuse_passthrough: bool,
+    #[serde(default)]
+    pub supports_remote_metadata: bool,
+    #[serde(default)]
+    pub supports_leases_and_fencing: bool,
+    #[serde(default)]
+    pub supports_consensus_ha: bool,
+    #[serde(default)]
+    pub supports_sharding: bool,
+    #[serde(default)]
+    pub supports_quorum_data: bool,
 }
 
 impl Default for BackendCapabilities {
@@ -48,6 +58,11 @@ impl Default for BackendCapabilities {
             supports_remote_blob: false,
             supports_registered_io: false,
             supports_fuse_passthrough: false,
+            supports_remote_metadata: false,
+            supports_leases_and_fencing: false,
+            supports_consensus_ha: false,
+            supports_sharding: false,
+            supports_quorum_data: false,
         }
     }
 }
@@ -189,5 +204,55 @@ impl FilesystemProfile {
             return dedup.validate(encryption);
         }
         Ok(false)
+    }
+}
+
+/// Stage 7 distributed capability requirements validated against `BackendCapabilities` (`INV-025`, `ADR-0018`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stage7ClusterRequirements {
+    pub require_remote_metadata: bool,
+    pub require_leases_and_fencing: bool,
+    pub require_consensus_ha: bool,
+    pub require_sharding: bool,
+    pub require_quorum_data: bool,
+}
+
+impl FilesystemProfile {
+    /// Validates Stage 7 distributed capabilities without silent fallback (`INV-025`, `ADR-0018`).
+    pub fn validate_stage7(
+        &self,
+        meta_caps: &BackendCapabilities,
+        blob_caps: &BackendCapabilities,
+        reqs: &Stage7ClusterRequirements,
+    ) -> FsResult<()> {
+        self.validate(meta_caps, blob_caps)?;
+        if reqs.require_remote_metadata && !meta_caps.supports_remote_metadata {
+            return Err(FsError::CapabilityUnsupported(
+                "Stage 7 remote metadata requested on backend without supports_remote_metadata".into(),
+            ));
+        }
+        if reqs.require_leases_and_fencing
+            && (!meta_caps.supports_leases_and_fencing || !blob_caps.supports_leases_and_fencing)
+        {
+            return Err(FsError::CapabilityUnsupported(
+                "Stage 7 lease/fencing requested on backend without supports_leases_and_fencing".into(),
+            ));
+        }
+        if reqs.require_consensus_ha && !meta_caps.supports_consensus_ha {
+            return Err(FsError::CapabilityUnsupported(
+                "Stage 7 Raft HA consensus requested on backend without supports_consensus_ha".into(),
+            ));
+        }
+        if reqs.require_sharding && !meta_caps.supports_sharding {
+            return Err(FsError::CapabilityUnsupported(
+                "Stage 7 Volume sharding requested on backend without supports_sharding".into(),
+            ));
+        }
+        if reqs.require_quorum_data && !blob_caps.supports_quorum_data {
+            return Err(FsError::CapabilityUnsupported(
+                "Stage 7 quorum data plane requested on blob backend without supports_quorum_data".into(),
+            ));
+        }
+        Ok(())
     }
 }

@@ -67,6 +67,26 @@ pub enum FsError {
     MergeConflict(String),
     #[error("sync target diverged: {0}")]
     SyncDiverged(String),
+    #[error("stale or fenced lease {lease_id} (token {fencing_token}): {reason}")]
+    StaleLease {
+        lease_id: u64,
+        fencing_token: u64,
+        reason: String,
+    },
+    #[error("not shard leader (term {term}, leader hint {leader_hint:?})")]
+    NotLeader {
+        leader_hint: Option<u64>,
+        term: u64,
+    },
+    #[error("wrong shard (expected shard {expected_shard}, epoch {shard_epoch})")]
+    WrongShard {
+        expected_shard: u64,
+        shard_epoch: u64,
+    },
+    #[error("cross-shard atomic operation not supported (EXDEV): {0}")]
+    CrossShardNotSupported(String),
+    #[error("quorum unavailable: {0}")]
+    QuorumUnavailable(String),
 }
 
 pub type FsResult<T> = Result<T, FsError>;

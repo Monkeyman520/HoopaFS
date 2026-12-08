@@ -554,3 +554,110 @@ fn registered_buffer_pool_and_io_ring_enforce_bounds() {
         .unwrap_err();
     assert!(matches!(err, FsError::WouldBlock(_)));
 }
+
+
+#[test]
+fn stage7_capabilities_backward_compat_and_fail_closed_validation() {
+    use fs_core::{
+        AutoSyncPolicy, BranchEpoch, BranchId, ConflictPolicy, DurabilityMode, FencingToken,
+        LeaseGrant, LeaseId, MetaOp, MutationBounds, MutationPlan, NodeId, OperationId,
+        ReadConsistency, ShardEpoch, ShardId, Stage7ClusterRequirements,
+    };
+
+    // Legacy Stage 1-6 JSON without Stage 7 fields deserializes cleanly with false defaults.
+    let mut legacy_caps = serde_json::to_value(BackendCapabilities::default()).unwrap();
+    for k in [
+        "supports_remote_metadata",
+        "supports_leases_and_fencing",
+        "supports_consensus_ha",
+        "supports_sharding",
+        "supports_quorum_data",
+    ] {
+        legacy_caps.as_object_mut().unwrap().remove(k);
+    }
+    let decoded: BackendCapabilities = serde_json::from_value(legacy_caps).unwrap();
+    assert!(!decoded.supports_remote_metadata);
+    assert!(!decoded.supports_leases_and_fencing);
+    assert!(!decoded.supports_consensus_ha);
+    assert!(!decoded.supports_sharding);
+    assert!(!decoded.supports_quorum_data);
+
+    // Single-node capabilities fail closed when Stage 7 features are requested (INV-025).
+    let reqs = Stage7ClusterRequirements {
+        require_remote_metadata: true,
+        require_leases_and_fencing: true,
+        require_consensus_ha: true,
+        require_sharding: true,
+        require_quorum_data: true,
+    };
+    let err = FilesystemProfile::DurableStorage
+        .validate_stage7(&decoded, &decoded, &reqs)
+        .unwrap_err();
+    assert!(matches!(err, FsError::CapabilityUnsupported(_)));
+
+    let cluster_caps = BackendCapabilities {
+        supports_remote_metadata: true,
+        supports_leases_and_fencing: true,
+        supports_consensus_ha: true,
+        supports_sharding: true,
+        supports_quorum_data: true,
+        ..Default::default()
+    };
+    assert!(
+        FilesystemProfile::RemoteWorkspace
+            .validate_stage7(&cluster_caps, &cluster_caps, &reqs)
+            .is_ok()
+    );
+
+    // MutationBounds enforces max_ops and max_bytes.
+    let bounds = MutationBounds {
+        max_ops: 1,
+        max_bytes: 4096,
+        max_duration_ms: 1000,
+    };
+    let op = MetaOp::DeleteDentry {
+        parent: fs_core::InodeId(1),
+        name: "a".into(),
+    };
+    let oversized = MutationPlan {
+        op_id: OperationId(1),
+        payload_digest: [0; 32],
+        branch_id: BranchId(1),
+        expected_epoch: BranchEpoch(1),
+        durability: DurabilityMode::Durable,
+        checks: vec![],
+        ops: vec![op.clone(), op],
+    };
+    assert!(matches!(
+        bounds.validate_plan(&oversized),
+        Err(FsError::InvalidArgument(_))
+    ));
+
+    // Error & type serde round-trip checks
+    let err_stale = FsError::StaleLease {
+        lease_id: 7,
+        fencing_token: 42,
+        reason: "superseded".into(),
+    };
+    assert!(err_stale.to_string().contains("42"));
+    let err_xdev = FsError::CrossShardNotSupported("vol 1 != vol 2".into());
+    assert!(err_xdev.to_string().contains("EXDEV"));
+
+    let lease = LeaseGrant {
+        lease_id: LeaseId(7),
+        branch_id: BranchId(1),
+        holder: NodeId(2),
+        fencing_token: FencingToken(42),
+        issued_at_ns: 10,
+        expires_at_ns: 20,
+        revoked: false,
+    };
+    let round: LeaseGrant =
+        serde_json::from_slice(&serde_json::to_vec(&lease).unwrap()).unwrap();
+    assert_eq!(round, lease);
+    assert_eq!(ReadConsistency::default(), ReadConsistency::Linearizable);
+    assert_eq!(ConflictPolicy::default(), ConflictPolicy::FailAndStage);
+    assert_eq!(AutoSyncPolicy::default().conflict_policy, ConflictPolicy::FailAndStage);
+    assert_eq!(ShardId(1).0, 1);
+    assert_eq!(ShardEpoch(2).0, 2);
+}

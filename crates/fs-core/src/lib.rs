@@ -42,6 +42,7 @@ pub use platform::{DesktopMountCapabilities, MountDescriptor, MountKind};
 pub use pool::{CoreConfig, HoopaCore, now_unix_ns};
 pub use profile::{
     BackendCapabilities, FilesystemProfile, PortabilityProfile, ProviderCapabilities,
+    Stage7ClusterRequirements,
 };
 pub use provider::{
     AdvisoryLockManager,
@@ -80,4 +81,7 @@ pub use types::{
     PhysicalLocation, PoolCapacityStats, PoolId, PoolReservesConfig, ROOT_INODE_ID, ReaddirCookie,
     ReaddirPage, ReserveClass, SecurityDomainId, SessionId, SnapshotId, StorageTier, TxgId,
     VolumeId, WorkspaceId,
+    AutoSyncPolicy, AutoSyncTrigger, ConflictPolicy, FencingToken, LeaseGrant, LeaseGuard,
+    LeaseId, LeaseRecord, MutationBounds, NodeId, ReadConsistency, ShardAssignment, ShardEpoch,
+    ShardId, ShardMapSnapshot,
 };

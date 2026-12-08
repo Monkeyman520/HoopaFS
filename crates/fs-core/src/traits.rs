@@ -190,6 +190,27 @@ impl MutationPlan {
     }
 }
 
+impl crate::types::MutationBounds {
+    /// Validates that `plan` respects `max_ops` and `max_bytes` before submission (`ADR-0010`).
+    pub fn validate_plan(&self, plan: &MutationPlan) -> FsResult<()> {
+        if plan.ops.len() > self.max_ops {
+            return Err(crate::error::FsError::InvalidArgument(format!(
+                "mutation plan op count {} exceeds bound {}",
+                plan.ops.len(),
+                self.max_ops
+            )));
+        }
+        let approx_bytes = serde_json::to_vec(plan).map(|v| v.len()).unwrap_or(0);
+        if approx_bytes > self.max_bytes {
+            return Err(crate::error::FsError::InvalidArgument(format!(
+                "mutation plan size {} bytes exceeds bound {} bytes",
+                approx_bytes, self.max_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Explicit 4-way transaction outcome (ADR-0003, INV-024).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommitOutcome {
